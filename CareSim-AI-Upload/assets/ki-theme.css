@@ -1,0 +1,190 @@
+/* KI.Werkstatt Ausbildung NRW – Corporate Design Theme for CareSim AI */
+
+:root {
+  /* Cyan / Petrol ramp (maps teal-* utilities to KI.Werkstatt Cyan/Teal) */
+  --color-teal-50: #ebf7fa;
+  --color-teal-100: #d9f0f7;
+  --color-teal-200: #b3e2ef;
+  --color-teal-300: #74cbe0;
+  --color-teal-400: #2eb5d1;
+  --color-teal-500: #00a5c8;
+  --color-teal-600: #0097b2;
+  --color-teal-700: #007c94;
+  --color-teal-800: #006075;
+  --color-teal-900: #0b4359;
+  --color-teal-950: #072b3b;
+
+  /* Cool KI.Werkstatt Navy / Blue-Slate ramp */
+  --color-slate-50: #f5f8fc;
+  --color-slate-100: #edf3fa;
+  --color-slate-200: #dce6f2;
+  --color-slate-300: #c4d4e8;
+  --color-slate-400: #8fa3bd;
+  --color-slate-500: #5e718a;
+  --color-slate-600: #4a5a70;
+  --color-slate-700: #1e3a5f;
+  --color-slate-800: #133a6e;
+  --color-slate-900: #0b2a5b;
+  --color-slate-950: #071d40;
+
+  /* Map warm stone tokens to the same cool KI.Werkstatt Blue-Slate ramp */
+  --color-stone-50: #f5f8fc;
+  --color-stone-100: #edf3fa;
+  --color-stone-200: #dce6f2;
+  --color-stone-300: #c4d4e8;
+  --color-stone-400: #8fa3bd;
+  --color-stone-500: #5e718a;
+  --color-stone-600: #4a5a70;
+  --color-stone-700: #2b4366;
+  --color-stone-800: #133a6e;
+  --color-stone-900: #0b2a5b;
+  --color-stone-950: #071d40;
+
+  /* Map indigo accents to KI.Werkstatt Purple */
+  --color-indigo-50: #f3eefa;
+  --color-indigo-200: #d8c4ec;
+  --color-indigo-800: #6b2d9b;
+}
+
+/* Base page background & ambient KI.Werkstatt Cyan-to-Purple glow */
+body {
+  background-color: #f5f8fc;
+  color: #0b2a5b;
+  position: relative;
+}
+
+body::before {
+  content: "";
+  position: fixed;
+  inset: -8vh -8vw;
+  z-index: -1;
+  background:
+    radial-gradient(ellipse at 10% 10%, #d9f0f7 0%, transparent 50%),
+    radial-gradient(ellipse at 92% 8%, #ede5f7 0%, transparent 45%);
+  opacity: 0.5;
+  pointer-events: none;
+}
+
+/* KI.Werkstatt brand gradient bar (Cyan -> Royal Blue -> Purple) */
+.ki-gradient-bar {
+  background: linear-gradient(90deg, #00a5c8 0%, #1b6ca8 52%, #6b2d9b 100%);
+}
+
+/* Override hardcoded warm-cream arbitrary classes from compiled CSS */
+.bg-\[\#f8f5ef\] {
+  background-color: transparent;
+}
+
+.bg-\[\#fffdf9\] {
+  background-color: #ffffff;
+}
+
+.bg-\[\#fffdf9\]\/95 {
+  background-color: rgba(255, 255, 255, 0.95);
+}
+
+.bg-\[\#faf7f2\] {
+  background-color: #f5f8fc;
+}
+
+.bg-\[\#faf7f2\]\/70 {
+  background-color: rgba(245, 248, 252, 0.8);
+}
+
+.bg-\[\#f6f2ea\] {
+  background-color: #edf5fb;
+}
+
+/* Override warm gradient stops to cool KI.Werkstatt Cyan -> White -> Purple tint */
+.from-\[\#f4ede2\],
+.from-\[\#f6f1e8\],
+.from-\[\#f3ece0\],
+.from-\[\#eaf4f0\] {
+  --tw-gradient-from: #ebf6fa;
+}
+
+.via-\[\#fbf8f2\],
+.via-\[\#fffdf9\] {
+  --tw-gradient-via: #ffffff;
+}
+
+.to-\[\#e4eee9\],
+.to-\[\#eef5f2\],
+.to-\[\#eaf3ef\],
+.to-\[\#fdf3e3\] {
+  --tw-gradient-to: #f3eefa;
+}
+
+/* Header & Footer logos */
+.cs-ki-logo {
+  height: 2.25rem;
+  width: auto;
+  object-fit: contain;
+}
+
+.cs-footer-partner-logo {
+  height: 2.25rem;
+  max-width: 100%;
+  width: auto;
+  object-fit: contain;
+}
+
+.cs-footer-funding-logo {
+  height: 2.5rem;
+  max-width: 100%;
+  width: auto;
+  object-fit: contain;
+}
+
+.cs-footer-logos-row {
+  padding-top: 1.25rem;
+  padding-bottom: 1.25rem;
+}
+
+.cs-footer-legal-row {
+  border-top: 1px solid rgba(220, 230, 242, 0.85);
+}
+
+@media (min-width: 640px) {
+  .cs-footer-partner-logo {
+    height: 2.5rem;
+  }
+
+  .cs-footer-funding-logo {
+    height: 3rem;
+  }
+}
+
+@media (max-width: 767px) {
+  .cs-ki-logo {
+    height: 1.875rem;
+  }
+
+  .cs-dialog-section {
+    border-color: #dce6f2 !important;
+  }
+
+  .cs-avatar-status {
+    background: #f5f8fc !important;
+    border-bottom-color: #dce6f2 !important;
+  }
+
+  .cs-avatar-stage {
+    background: linear-gradient(180deg, #ebf6fa 0%, #ffffff 60%, #f3eefa 100%) !important;
+    border-bottom-color: #dce6f2 !important;
+  }
+
+  .cs-chat-form {
+    border-top-color: #dce6f2 !important;
+  }
+
+  .cs-suggestions {
+    background: #f5f8fc !important;
+    border-top-color: #edf3fa !important;
+  }
+
+  .cs-audio-controls {
+    background: #f5f8fc !important;
+    border-top-color: #dce6f2 !important;
+  }
+}

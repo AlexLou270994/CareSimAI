@@ -61,18 +61,6 @@
     gap: 0.5rem !important;
   }
 
-  .cs-header-brand > button > div:first-child {
-    width: 1.875rem !important;
-    height: 1.875rem !important;
-    border-radius: 0.5rem !important;
-    flex-shrink: 0;
-  }
-
-  .cs-header-brand > button > div:first-child svg {
-    width: 1.05rem !important;
-    height: 1.05rem !important;
-  }
-
   .cs-header-brand span {
     font-size: 0.9375rem !important;
     white-space: nowrap;

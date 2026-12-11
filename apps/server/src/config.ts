@@ -40,13 +40,9 @@ export function loadServerConfig(): ServerConfig {
     process.env.ENABLE_LIVE_AVATAR_VIDEO?.trim().toLowerCase() === 'true';
 
   const liveModel =
-    process.env.OPENAI_LIVE_MODEL?.trim() ||
-    process.env.GEMINI_LIVE_MODEL?.trim() ||
-    'gpt-realtime';
+    process.env.OPENAI_LIVE_MODEL?.trim() || 'gpt-realtime';
   const textModel =
-    process.env.OPENAI_TEXT_MODEL?.trim() ||
-    process.env.GEMINI_TEXT_MODEL?.trim() ||
-    'gpt-4.1-mini';
+    process.env.OPENAI_TEXT_MODEL?.trim() || 'gpt-4.1-mini';
 
   return {
     port,

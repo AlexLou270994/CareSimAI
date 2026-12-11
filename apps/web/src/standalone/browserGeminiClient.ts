@@ -71,7 +71,13 @@ export async function discoverGeminiModels(
 
     const rawIds = (body.data ?? []).map((m) => m?.id).filter((id): id is string => Boolean(id));
     const liveModels = rawIds.filter(
-      (id) => id.includes('realtime') && !id.includes('transcribe') && !id.includes('tts')
+      (id) =>
+        id.includes('realtime') &&
+        !id.includes('transcribe') &&
+        !id.includes('tts') &&
+        !id.includes('whisper') &&
+        !id.includes('translate') &&
+        !id.includes('preview')
     );
 
     liveModels.sort((a, b) => {
@@ -80,11 +86,9 @@ export async function discoverGeminiModels(
           ? 0
           : name === 'gpt-realtime-mini'
           ? 1
-          : name === 'gpt-4o-mini-realtime-preview'
+          : name.startsWith('gpt-realtime-')
           ? 2
-          : name.includes('gpt-4o-realtime')
-          ? 3
-          : 4;
+          : 3;
       return rank(a) - rank(b);
     });
 
@@ -297,7 +301,10 @@ async function executeWithModelFallback<T>(options: {
         lower.includes('401') ||
         lower.includes('403') ||
         lower.includes('permission') ||
-        lower.includes('unauthenticated')
+        lower.includes('unauthenticated') ||
+        lower.includes('no credits remaining') ||
+        lower.includes('insufficient_quota') ||
+        lower.includes('billing')
       ) {
         throw err;
       }

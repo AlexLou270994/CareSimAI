@@ -79,7 +79,10 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       lower.includes('permission');
     const statusCode = isAuthError
       ? 401
-      : lower.includes('429') || lower.includes('quota')
+      : lower.includes('429') ||
+          lower.includes('quota') ||
+          lower.includes('no credits') ||
+          lower.includes('billing')
       ? 429
       : 502;
     return { msg, isAuthError, statusCode };

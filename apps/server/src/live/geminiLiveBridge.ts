@@ -93,12 +93,20 @@ function classifyOpenAiError(err: unknown): {
     lower.includes('insufficient_quota') ||
     lower.includes('rate_limit') ||
     lower.includes('resource_exhausted') ||
-    lower.includes('quota')
+    lower.includes('quota') ||
+    lower.includes('no credits') ||
+    lower.includes('billing')
   ) {
+    const isBilling =
+      lower.includes('no credits') ||
+      lower.includes('insufficient_quota') ||
+      lower.includes('billing');
     return {
       code: 'QUOTA_EXCEEDED',
-      message: `API-Limit (Quota/Rate-Limit) erreicht (${raw}). Bitte kurz warten und erneut verbinden.`,
-      retryable: true,
+      message: isBilling
+        ? `OpenAI-Guthaben erschöpft (${raw}). Bitte Guthaben unter platform.openai.com/settings/organization/billing/ aufladen.`
+        : `API-Limit (Quota/Rate-Limit) erreicht (${raw}). Bitte kurz warten und erneut verbinden.`,
+      retryable: !isBilling,
     };
   }
   if (
@@ -333,16 +341,10 @@ export function attachLiveWebSocketHandler(
       const candidateModels = Array.from(
         new Set(
           discoveredLiveModels.length > 0
-            ? [
-                ...discoveredLiveModels,
-                config.liveModel,
-                'gpt-realtime',
-                'gpt-realtime-mini',
-                'gpt-4o-mini-realtime-preview',
-              ]
-            : [config.liveModel, 'gpt-realtime', 'gpt-realtime-mini', 'gpt-4o-mini-realtime-preview']
+            ? [...discoveredLiveModels, config.liveModel, 'gpt-realtime', 'gpt-realtime-mini']
+            : [config.liveModel, 'gpt-realtime', 'gpt-realtime-mini']
         )
-      );
+      ).filter((m) => !m.includes('preview') && !m.includes('whisper') && !m.includes('translate'));
 
       const voiceName =
         scenario.patientProfile.voiceName?.trim() ||
@@ -359,7 +361,6 @@ export function attachLiveWebSocketHandler(
         if (closed) return;
         if (unavailableModels.has(model)) continue;
 
-        const isPreview = model.includes('preview');
         let socketRef: WebSocket | null = null;
         let setupConfirmed = false;
         let connectTimedOut = false;
@@ -372,16 +373,13 @@ export function attachLiveWebSocketHandler(
               reject(new Error(`Zeitüberschreitung beim Live-Handshake für ${model} (8s)`));
             }, 8000);
 
-            const headers: Record<string, string> = {
-              Authorization: `Bearer ${effectiveApiKey}`,
-            };
-            if (isPreview) {
-              headers['OpenAI-Beta'] = 'realtime=v1';
-            }
-
             const candidateWs = new WebSocket(
               `wss://api.openai.com/v1/realtime?model=${encodeURIComponent(model)}`,
-              { headers }
+              {
+                headers: {
+                  Authorization: `Bearer ${effectiveApiKey}`,
+                },
+              }
             );
             socketRef = candidateWs;
 
@@ -397,51 +395,30 @@ export function attachLiveWebSocketHandler(
               const eventType = typeof payload.type === 'string' ? payload.type : '';
 
               if (eventType === 'session.created') {
-                const updateMsg = isPreview
-                  ? {
-                      type: 'session.update',
-                      session: {
-                        modalities: init.enableVoiceOutput ? ['text', 'audio'] : ['text'],
-                        instructions: systemPrompt,
-                        voice: voiceName,
-                        input_audio_format: 'pcm16',
-                        output_audio_format: 'pcm16',
-                        input_audio_transcription: {
-                          model: 'whisper-1',
-                          language: 'de',
-                        },
+                const updateMsg = {
+                  type: 'session.update',
+                  session: {
+                    type: 'realtime',
+                    output_modalities: init.enableVoiceOutput ? ['audio'] : ['text'],
+                    instructions: systemPrompt,
+                    audio: {
+                      input: {
+                        format: { type: 'audio/pcm', rate: 24000 },
+                        transcription: { model: 'gpt-4o-transcribe', language: 'de' },
                         turn_detection: {
                           type: 'server_vad',
                           silence_duration_ms: 650,
                         },
-                        tools,
-                        tool_choice: 'auto',
                       },
-                    }
-                  : {
-                      type: 'session.update',
-                      session: {
-                        type: 'realtime',
-                        output_modalities: init.enableVoiceOutput ? ['audio'] : ['text'],
-                        instructions: systemPrompt,
-                        audio: {
-                          input: {
-                            format: { type: 'audio/pcm', rate: 24000 },
-                            transcription: { model: 'gpt-4o-transcribe', language: 'de' },
-                            turn_detection: {
-                              type: 'server_vad',
-                              silence_duration_ms: 650,
-                            },
-                          },
-                          output: {
-                            format: { type: 'audio/pcm', rate: 24000 },
-                            voice: voiceName,
-                          },
-                        },
-                        tools,
-                        tool_choice: 'auto',
+                      output: {
+                        format: { type: 'audio/pcm', rate: 24000 },
+                        voice: voiceName,
                       },
-                    };
+                    },
+                    tools,
+                    tool_choice: 'auto',
+                  },
+                };
 
                 if (candidateWs.readyState === WebSocket.OPEN) {
                   candidateWs.send(JSON.stringify(updateMsg));
@@ -710,12 +687,12 @@ export function attachLiveWebSocketHandler(
           const classified = classifyOpenAiError(err);
           console.error(`[OpenAIRealtimeBridge] Connect attempt failed (${model}):`, extractErrorMessage(err));
 
-          if (classified.code === 'INVALID_CREDENTIALS') {
+          if (classified.code === 'INVALID_CREDENTIALS' || classified.code === 'QUOTA_EXCEEDED') {
             sendJson(ws, {
               type: 'error',
               code: classified.code,
               message: classified.message,
-              retryable: false,
+              retryable: classified.retryable,
             });
             cleanup();
             return;

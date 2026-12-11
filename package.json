@@ -1,0 +1,25 @@
+{
+  "name": "caresim-ai",
+  "version": "1.0.0",
+  "private": true,
+  "description": "CareSim AI – Interaktive KI-Pflegesimulation mit Echtzeit-Sprachavatar und Gamification",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "concurrently -n server,web -c cyan,green \"npm run dev -w @caresim/server\" \"npm run dev -w @caresim/web\"",
+    "build": "npm run build -w @caresim/shared && npm run build -w @caresim/server && npm run build -w @caresim/web",
+    "build:pages": "npm run build -w @caresim/shared && node apps/web/scripts/build-github-pages.mjs",
+    "start": "npm run start -w @caresim/server",
+    "typecheck": "npm run typecheck -w @caresim/shared && npm run typecheck -w @caresim/server && npm run typecheck -w @caresim/web",
+    "test": "vitest run",
+    "test:e2e": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.59.0",
+    "concurrently": "^9.1.2",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1"
+  }
+}

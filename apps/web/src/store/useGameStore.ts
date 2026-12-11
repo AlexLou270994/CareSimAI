@@ -838,7 +838,12 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
         if (!chunk) return;
         if (speaker === 'trainee') {
           const prev = get().partialTraineeTranscript;
-          const merged = chunk.startsWith(prev) ? chunk : `${prev}${chunk}`;
+          const cleanChunk = chunk.trim();
+          const merged = !prev
+            ? cleanChunk
+            : cleanChunk.startsWith(prev)
+            ? cleanChunk
+            : `${prev} ${cleanChunk}`;
           set({ partialTraineeTranscript: merged });
         } else {
           const prev = get().partialPatientTranscript;

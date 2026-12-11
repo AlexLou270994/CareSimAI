@@ -155,6 +155,17 @@ export function buildRealtimeSessionPrompt(
 }
 
 /**
+ * Liefert einen kompakten deutschen Fachvokabular-Hinweis für das Spracherkennungsmodell
+ * (gpt-4o-transcribe), damit Patientennamen und Pflegebegriffe präziser erkannt werden.
+ */
+export function buildTranscriptionPrompt(scenario: ScenarioDefinition): string {
+  return [
+    `Deutsches Pflegegespräch in der Pflegeausbildung mit ${scenario.patientProfile.displayName} (${scenario.title}).`,
+    `Typische Begriffe: Blutdruck, Puls, Sauerstoffsättigung, SpO2, Atemfrequenz, Temperatur, Fieber, Schmerzskala, NRS, Schwindel, Übelkeit, Kutschersitz, Lippenbremse, COPD, Demenz, Mobilisation, Bettkante, Sturzgefahr, Klingel, Hausschuhe, Wundverband, Wunde, Fachkraft, Pflegekraft, Arzt, Übergabe, Validation, Einverständnis.`,
+  ].join(' ');
+}
+
+/**
  * Gemini Function Declaration (OpenAPI Schema) für strukturierte Intent-Erkennung.
  */
 export function buildLiveToolsDeclaration(scenario: ScenarioDefinition) {

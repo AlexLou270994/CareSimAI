@@ -33,14 +33,27 @@ export function downsampleFloat32ToInt16Pcm(
     const ratio = inputSampleRate / targetRate;
     const newLength = Math.max(1, Math.floor(float32Samples.length / ratio));
     monoFloat = new Float32Array(newLength);
-    for (let i = 0; i < newLength; i++) {
-      const srcIdx = i * ratio;
-      const idx0 = Math.floor(srcIdx);
-      const idx1 = Math.min(float32Samples.length - 1, idx0 + 1);
-      const frac = srcIdx - idx0;
-      monoFloat[i] =
-        (float32Samples[idx0] ?? 0) * (1 - frac) +
-        (float32Samples[idx1] ?? 0) * frac;
+    if (ratio > 1) {
+      // Box-Mittelung über das Zeitfenster verhindert Aliasing bei 48/44.1 kHz -> 24 kHz
+      for (let i = 0; i < newLength; i++) {
+        const start = Math.floor(i * ratio);
+        const end = Math.min(float32Samples.length, Math.max(start + 1, Math.floor((i + 1) * ratio)));
+        let sum = 0;
+        for (let j = start; j < end; j++) {
+          sum += float32Samples[j] ?? 0;
+        }
+        monoFloat[i] = sum / (end - start);
+      }
+    } else {
+      for (let i = 0; i < newLength; i++) {
+        const srcIdx = i * ratio;
+        const idx0 = Math.floor(srcIdx);
+        const idx1 = Math.min(float32Samples.length - 1, idx0 + 1);
+        const frac = srcIdx - idx0;
+        monoFloat[i] =
+          (float32Samples[idx0] ?? 0) * (1 - frac) +
+          (float32Samples[idx1] ?? 0) * frac;
+      }
     }
   }
 
@@ -303,7 +316,7 @@ export class ProgressiveAudioEngine {
       this.activeSources = this.activeSources.filter((s) => s !== src);
       if (this.activeSources.length === 0 && ctx.currentTime >= this.nextPlayTime - 0.05) {
         this.isPlaying = false;
-        this.muteMicUntilMs = Date.now() + 220;
+        this.muteMicUntilMs = Date.now() + 80;
         this.onSpeakingChange(false);
         this.onAudioLevel(0);
       }
@@ -327,7 +340,7 @@ export class ProgressiveAudioEngine {
     }
     this.activeSources = [];
     this.isPlaying = false;
-    this.muteMicUntilMs = Date.now() + 220;
+    this.muteMicUntilMs = Date.now() + 80;
 
     if (this.levelRafId !== null) {
       cancelAnimationFrame(this.levelRafId);
@@ -424,15 +437,15 @@ export class ProgressiveAudioEngine {
       const rms = Math.sqrt(sq / input.length);
       onMicLevel(Math.min(1, rms * 4));
 
-      // Echo-Gate: während Patient spricht + Cooldown nur bei aktivem Barge-in senden
+      // Sanftes Echo-Gate: Browser-EchoCancellation ist aktiv; während Patient spricht nur bei Barge-in senden
       const inEchoWindow = this.isPlaying || Date.now() < this.muteMicUntilMs;
       if (inEchoWindow) {
-        if (rms >= 0.085) {
+        if (rms >= 0.035) {
           this.bargeInLoudFrames++;
         } else {
           this.bargeInLoudFrames = 0;
         }
-        if (this.bargeInLoudFrames < 3) return;
+        if (this.bargeInLoudFrames < 2) return;
       } else {
         this.bargeInLoudFrames = 0;
       }

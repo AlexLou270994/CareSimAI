@@ -3,6 +3,7 @@ import WebSocket from 'ws';
 import {
   applyGameEvent,
   buildRealtimeSessionPrompt,
+  buildTranscriptionPrompt,
   getScenarioById,
   isResumedSimulation,
   LiveClientInitMessageSchema,
@@ -406,10 +407,17 @@ export function attachLiveWebSocketHandler(
                     audio: {
                       input: {
                         format: { type: 'audio/pcm', rate: 24000 },
-                        transcription: { model: 'gpt-4o-transcribe', language: 'de' },
+                        noise_reduction: { type: 'near_field' },
+                        transcription: {
+                          model: 'gpt-4o-transcribe',
+                          language: 'de',
+                          prompt: buildTranscriptionPrompt(scenario),
+                        },
                         turn_detection: {
                           type: 'server_vad',
-                          silence_duration_ms: 650,
+                          threshold: 0.55,
+                          prefix_padding_ms: 400,
+                          silence_duration_ms: 950,
                         },
                       },
                       output: {

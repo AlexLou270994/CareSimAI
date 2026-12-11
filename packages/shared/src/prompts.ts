@@ -99,6 +99,62 @@ export function buildPatientSystemPrompt(
 }
 
 /**
+ * Erkennt, ob eine Sitzung bereits begonnen/pausiert war und ab dem bisherigen Stand
+ * fortgesetzt wird (statt neu mit der Eröffnungsbegrüßung zu starten).
+ */
+export function isResumedSimulation(state: GameState): boolean {
+  const hasPriorDialogue =
+    state.transcript.some((t) => t.speaker === 'trainee') || state.transcript.length > 1;
+  const hasPriorProgress =
+    state.completedActions.length > 0 ||
+    state.completedObservations.length > 0 ||
+    state.eventHistory.some(
+      (e) => e.type === 'SESSION_PAUSED' || e.type === 'SESSION_RESUMED'
+    );
+  return hasPriorDialogue || hasPriorProgress;
+}
+
+/**
+ * Baut den Systemprompt für eine Realtime-Verbindung und ergänzt bei Wiederaufnahme
+ * (nach Pause/Trennung) den bisherigen Gesprächsverlauf, damit das Szenario nahtlos
+ * weiterläuft statt von vorne zu beginnen.
+ */
+export function buildRealtimeSessionPrompt(
+  scenario: ScenarioDefinition,
+  state: GameState
+): string {
+  const basePrompt = buildPatientSystemPrompt(scenario, state);
+  if (!isResumedSimulation(state)) {
+    return basePrompt;
+  }
+
+  const historyLines = state.transcript
+    .slice(-16)
+    .map((entry, idx) => {
+      const speaker =
+        entry.speaker === 'trainee'
+          ? 'Pflegekraft'
+          : entry.speaker === 'patient'
+          ? scenario.patientProfile.displayName
+          : 'System';
+      return `${idx + 1}. [${speaker}]: ${entry.text}`;
+    })
+    .join('\n');
+
+  return [
+    basePrompt,
+    ``,
+    `8. FORTSETZUNG NACH PAUSE (SEHR WICHTIG)`,
+    `- Dieses Gespräch wurde kurz pausiert und wird jetzt exakt ab diesem Stand fortgesetzt.`,
+    `- Beginne das Szenario NICHT von vorne und wiederhole NICHT deine Eröffnungsbegrüßung ("${scenario.initialGreeting}").`,
+    `- Knüpfe nahtlos an das bisher Gesagte sowie alle bereits erledigten Maßnahmen und Befunde an und warte auf die nächste Äußerung der Pflegekraft.`,
+    ``,
+    `BISHERIGER GESPRÄCHSVERLAUF:`,
+    historyLines || '(Bisher keine weiteren Gesprächsbeiträge)',
+  ].join('\n');
+}
+
+/**
  * Gemini Function Declaration (OpenAPI Schema) für strukturierte Intent-Erkennung.
  */
 export function buildLiveToolsDeclaration(scenario: ScenarioDefinition) {

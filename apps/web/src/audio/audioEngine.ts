@@ -109,7 +109,7 @@ export class ProgressiveAudioEngine {
       this.setupOutputChain(this.audioCtx);
     }
 
-    if (this.audioCtx.state === 'suspended') {
+    if (this.audioCtx.state !== 'running') {
       void this.audioCtx.resume().catch(() => {});
     }
 
@@ -135,7 +135,7 @@ export class ProgressiveAudioEngine {
       this.audioCtx = new Ctor();
       this.setupOutputChain(this.audioCtx);
     }
-    if (this.audioCtx.state === 'suspended') {
+    if (this.audioCtx.state !== 'running') {
       await this.audioCtx.resume().catch(() => {});
     }
     return this.audioCtx;

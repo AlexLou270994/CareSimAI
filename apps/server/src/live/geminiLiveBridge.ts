@@ -2,8 +2,9 @@ import { randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
 import {
   applyGameEvent,
-  buildPatientSystemPrompt,
+  buildRealtimeSessionPrompt,
   getScenarioById,
+  isResumedSimulation,
   LiveClientInitMessageSchema,
   ReportCommunicationIntentToolSchema,
   type GameEvent,
@@ -350,7 +351,8 @@ export function attachLiveWebSocketHandler(
         scenario.patientProfile.voiceName?.trim() ||
         scenario.patientProfile.fallbackVoiceName?.trim() ||
         'alloy';
-      const systemPrompt = buildPatientSystemPrompt(scenario, currentState);
+      const resumingSession = isResumedSimulation(currentState);
+      const systemPrompt = buildRealtimeSessionPrompt(scenario, currentState);
       const tools = buildRealtimeTools(scenario);
 
       let connectedModel = '';
@@ -603,6 +605,21 @@ export function attachLiveWebSocketHandler(
               }
 
               if (eventType === 'response.done') {
+                const respObj = payload.response as
+                  | { status?: string; status_details?: { error?: { message?: string } } }
+                  | undefined;
+                if (respObj?.status === 'failed') {
+                  const failMsg =
+                    respObj.status_details?.error?.message ||
+                    'OpenAI Realtime-Antwort fehlgeschlagen.';
+                  const classified = classifyOpenAiError(failMsg);
+                  sendJson(ws, {
+                    type: 'error',
+                    code: classified.code,
+                    message: classified.message,
+                    retryable: classified.retryable,
+                  });
+                }
                 sendJson(ws, { type: 'turn_complete' });
               }
             });
@@ -730,30 +747,34 @@ export function attachLiveWebSocketHandler(
         status: 'ACTIVE',
         model: connectedModel,
         avatarMode: 'simplified',
-        message: `Verbunden mit ${connectedModel} (Echtzeit-Sprachdialog aktiv • Vereinfachter Avatar)`,
+        message: resumingSession
+          ? `Verbunden mit ${connectedModel} (Gespräch ab Pausenstand fortgesetzt • Audio aktiv)`
+          : `Verbunden mit ${connectedModel} (Echtzeit-Sprachdialog aktiv • Vereinfachter Avatar)`,
       });
 
-      try {
-        if (realtimeWs.readyState === WebSocket.OPEN) {
-          realtimeWs.send(
-            JSON.stringify({
-              type: 'conversation.item.create',
-              item: {
-                type: 'message',
-                role: 'user',
-                content: [
-                  {
-                    type: 'input_text',
-                    text: `Die Simulation beginnt jetzt. Sprich in deiner Rolle als ${scenario.patientProfile.displayName} (${scenario.patientProfile.age} Jahre) mit altersentsprechender Stimme und passendem Sprechtempo (${scenario.patientProfile.voiceDirective ?? 'ruhig und authentisch'}). Begrüße die Pflegekraft direkt auf Deutsch mit deiner ersten Äußerung: "${scenario.initialGreeting}"`,
-                  },
-                ],
-              },
-            })
-          );
-          realtimeWs.send(JSON.stringify({ type: 'response.create' }));
+      if (!resumingSession) {
+        try {
+          if (realtimeWs.readyState === WebSocket.OPEN) {
+            realtimeWs.send(
+              JSON.stringify({
+                type: 'conversation.item.create',
+                item: {
+                  type: 'message',
+                  role: 'user',
+                  content: [
+                    {
+                      type: 'input_text',
+                      text: `Die Simulation beginnt jetzt. Sprich in deiner Rolle als ${scenario.patientProfile.displayName} (${scenario.patientProfile.age} Jahre) mit altersentsprechender Stimme und passendem Sprechtempo (${scenario.patientProfile.voiceDirective ?? 'ruhig und authentisch'}). Begrüße die Pflegekraft direkt auf Deutsch mit deiner ersten Äußerung: "${scenario.initialGreeting}"`,
+                    },
+                  ],
+                },
+              })
+            );
+            realtimeWs.send(JSON.stringify({ type: 'response.create' }));
+          }
+        } catch {
+          // ignore if immediately closed
         }
-      } catch {
-        // ignore if immediately closed
       }
       return;
     }

@@ -64,6 +64,7 @@ interface CareSimStoreState {
   partialTraineeTranscript: string;
   partialPatientTranscript: string;
   isSendingChat: boolean;
+  wasLiveBeforePause: boolean;
   lastActionNotice: string | null;
 
   // Aktionen
@@ -274,6 +275,7 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
   partialTraineeTranscript: '',
   partialPatientTranscript: '',
   isSendingChat: false,
+  wasLiveBeforePause: false,
   lastActionNotice: null,
 
   setView: (view) => set({ view }),
@@ -441,6 +443,7 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
       lastActionNotice: null,
       partialTraineeTranscript: '',
       partialPatientTranscript: '',
+      wasLiveBeforePause: false,
     });
 
     try {
@@ -502,23 +505,33 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
   },
 
   pauseSimulation: async () => {
-    const gs = get().gameState;
+    const st = get();
+    const gs = st.gameState;
     if (!gs) return;
+    const wasLive = st.liveStatus === 'connected' || st.liveStatus === 'connecting';
     cleanupMediaAndSockets(set);
+    set({ wasLiveBeforePause: wasLive });
     try {
       const res = await apiClient.submitEvent(gs.sessionId, {
         type: 'SESSION_PAUSED',
         source: 'SYSTEM',
       });
-      set({ gameState: res.state, liveStatusText: 'Simulation pausiert' });
+      set({
+        gameState: res.state,
+        liveStatusText: 'Simulation pausiert (Fortschritt gespeichert)',
+      });
     } catch {
       // ignore
     }
   },
 
   resumeSimulation: async () => {
-    const gs = get().gameState;
+    const st = get();
+    const gs = st.gameState;
     if (!gs) return;
+    getAudioEngine(set, get).unlockFromUserGesture();
+    const shouldReconnectLive = st.wasLiveBeforePause;
+    set({ wasLiveBeforePause: false });
     try {
       const res = await apiClient.submitEvent(gs.sessionId, {
         type: 'SESSION_RESUMED',
@@ -526,8 +539,13 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
       });
       set({
         gameState: res.state,
-        liveStatusText: 'Bereit zum Fortsetzen',
+        liveStatusText: shouldReconnectLive
+          ? 'Verbindung wird ab Pausenstand fortgesetzt…'
+          : 'Bereit zum Fortsetzen',
       });
+      if (shouldReconnectLive) {
+        await get().connectLiveVoice();
+      }
     } catch {
       // ignore
     }
@@ -660,6 +678,10 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
         speechState: 'idle',
         activeModelName: res.modelUsed ?? null,
       });
+
+      if (get().voiceOutputEnabled && !get().isMuted && res.replyText) {
+        getAudioEngine(set, get).speakLocalBrowserVoice(res.replyText);
+      }
     } catch (err) {
       set({
         isSendingChat: false,
@@ -700,6 +722,7 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
       ? createLiveSocket(gs.sessionId)
       : new WebSocket(apiClient.buildLiveWsUrl(gs.sessionId));
     wsInstance = ws;
+    let audioPlaybackChain: Promise<void> = Promise.resolve();
 
     ws.onopen = () => {
       if (wsInstance !== ws) return;
@@ -793,12 +816,17 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
           mp4StreamPlayer.pushBase64Chunk(data);
         } else {
           if (get().voiceOutputEnabled && !get().isMuted) {
-            const playResult = await engine.pushPcmChunk(data, mimeType);
-            if (playResult === 'suspended') {
-              set({ audioOutputBlocked: true });
-            } else if (playResult === 'played' && get().audioOutputBlocked) {
-              set({ audioOutputBlocked: false });
-            }
+            audioPlaybackChain = audioPlaybackChain
+              .then(async () => {
+                if (wsInstance !== ws) return;
+                const playResult = await engine.pushPcmChunk(data, mimeType);
+                if (playResult === 'suspended') {
+                  set({ audioOutputBlocked: true });
+                } else if (playResult === 'played' && get().audioOutputBlocked) {
+                  set({ audioOutputBlocked: false });
+                }
+              })
+              .catch(() => {});
           }
         }
         return;
@@ -1013,6 +1041,7 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
       debriefError: null,
       partialTraineeTranscript: '',
       partialPatientTranscript: '',
+      wasLiveBeforePause: false,
     });
 
     try {
@@ -1177,6 +1206,6 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
 
   exitToOverview: (targetView) => {
     cleanupMediaAndSockets(set);
-    set({ view: targetView });
+    set({ view: targetView, wasLiveBeforePause: false });
   },
 }));

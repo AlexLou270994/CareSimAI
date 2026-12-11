@@ -4,9 +4,11 @@ import {
   applyGameEvent,
   buildLiveToolsDeclaration,
   buildPatientSystemPrompt,
+  buildRealtimeSessionPrompt,
   computeDebriefing,
   createInitialGameState,
   getScenarioById,
+  isResumedSimulation,
   replayGameEvents,
   scenario1Mobilisation,
   scenario2PostopPain,
@@ -568,5 +570,48 @@ describe('CareSim Deterministic GameEngine', () => {
       })
     );
     expect(allowedToilet.accepted).toBe(true);
+  });
+
+  it('detects resumed sessions after pause and preserves transcript context without restarting', () => {
+    const init = createInitialGameState(scenario1Mobilisation, 'resume-s1', 'live', 1000);
+    const started = applyGameEvent(
+      scenario1Mobilisation,
+      init,
+      makeEvent({ id: 'rs-1', sessionId: 'resume-s1', type: 'SESSION_STARTED', source: 'SYSTEM' })
+    ).state;
+
+    expect(isResumedSimulation(started)).toBe(false);
+    expect(buildRealtimeSessionPrompt(scenario1Mobilisation, started)).not.toContain(
+      'FORTSETZUNG NACH PAUSE'
+    );
+
+    const withDialogue = {
+      ...started,
+      transcript: [
+        ...started.transcript,
+        {
+          id: 'tr-u1',
+          speaker: 'trainee' as const,
+          text: 'Frau Weber, setzen Sie sich bitte langsam zurück aufs Bett.',
+          timestamp: 1200,
+          source: 'voice' as const,
+        },
+      ],
+    };
+    const paused = applyGameEvent(
+      scenario1Mobilisation,
+      withDialogue,
+      makeEvent({ id: 'rs-2', sessionId: 'resume-s1', type: 'SESSION_PAUSED', source: 'SYSTEM' })
+    ).state;
+    const resumed = applyGameEvent(
+      scenario1Mobilisation,
+      paused,
+      makeEvent({ id: 'rs-3', sessionId: 'resume-s1', type: 'SESSION_RESUMED', source: 'SYSTEM' })
+    ).state;
+
+    expect(isResumedSimulation(resumed)).toBe(true);
+    const resumePrompt = buildRealtimeSessionPrompt(scenario1Mobilisation, resumed);
+    expect(resumePrompt).toContain('FORTSETZUNG NACH PAUSE');
+    expect(resumePrompt).toContain('setzen Sie sich bitte langsam zurück aufs Bett');
   });
 });

@@ -119,230 +119,79 @@ export function resolveOpenAiApiKey(
   return apiKey || null;
 }
 
-const MODEL_CACHE_TTL_MS = 5 * 60 * 1000;
-const discoveredTextModelsCache = new Map<
-  string,
-  { models: string[]; expiresAt: number }
->();
-
-function cacheKeyForApiKey(apiKey: string): string {
-  return `${apiKey.length}:${apiKey.slice(0, 6)}:${apiKey.slice(-4)}`;
-}
-
 async function callOpenAiChatWithTimeout(
   apiKey: string,
   params: ChatCompletionParams,
-  timeoutMs: number
+  timeoutMs: number,
+  signal?: AbortSignal
 ): Promise<string> {
   const controller = new AbortController();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-
-  const timeoutPromise = new Promise<never>((_, reject) => {
+  const combined = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+  let timer: ReturnType<typeof setTimeout>;
+  const timedOut = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
       controller.abort();
-      reject(new Error(`Zeitüberschreitung beim KI-Modellaufruf (${timeoutMs} ms).`));
+      reject(new Error('Zeitüberschreitung beim KI-Modellaufruf.'));
     }, timeoutMs);
   });
-
-  try {
-    const payload: Record<string, unknown> = {
-      model: params.model,
-      temperature: params.temperature ?? 0.4,
-      max_completion_tokens: params.maxCompletionTokens ?? 280,
-      messages: params.messages,
-    };
-    if (params.jsonMode) {
-      payload.response_format = { type: 'json_object' };
-    }
-
-    const res = await Promise.race([
-      fetch('https://api.openai.com/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify(payload),
-        signal: controller.signal,
+  const call = async () => {
+    combined.throwIfAborted();
+    const res = await fetch('https://api.openai.com/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model: params.model,
+        temperature: params.temperature ?? 0.4,
+        max_completion_tokens: params.maxCompletionTokens ?? 280,
+        messages: params.messages,
+        ...(params.jsonMode ? { response_format: { type: 'json_object' } } : {}),
       }),
-      timeoutPromise,
-    ]);
-
-    const body = (await res.json().catch(() => ({}))) as {
-      error?: { message?: string };
-      choices?: Array<{ message?: { content?: string } }>;
-    };
-
-    if (!res.ok) {
-      const msg = body.error?.message || `HTTP ${res.status}`;
-      const err = new Error(msg) as Error & { status?: number };
-      err.status = res.status;
-      throw err;
-    }
-
-    const content = body.choices?.[0]?.message?.content?.trim();
-    if (!content) {
-      throw new Error('Leere Modellantwort von OpenAI erhalten.');
-    }
-    return content;
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-  }
-}
-
-const PREFERRED_TEXT_MODELS = ['gpt-4.1-mini', 'gpt-4.1', 'gpt-4o-mini'];
-
-function rankTextModels(models: string[], configuredModel: string): string[] {
-  const score = (name: string): number => {
-    if (name === configuredModel) return 0;
-    const idx = PREFERRED_TEXT_MODELS.indexOf(name);
-    if (idx !== -1) return idx + 1;
-    if (name.startsWith('gpt-4.1-mini')) return 10;
-    if (name.startsWith('gpt-4.1')) return 15;
-    if (name.startsWith('gpt-4o-mini')) return 20;
-    if (name.startsWith('gpt-4o')) return 25;
-    return 50;
-  };
-
-  const unique = Array.from(new Set(models.filter(Boolean)));
-  unique.sort((a, b) => score(a) - score(b));
-  return unique;
-}
-
-async function getPrioritizedTextModels(
-  config: ServerConfig,
-  overrideApiKey?: string
-): Promise<string[]> {
-  const fallbackList = Array.from(
-    new Set([config.textModel, ...PREFERRED_TEXT_MODELS])
-  );
-
-  const apiKey = overrideApiKey?.trim() || config.geminiApiKey;
-  if (!apiKey || process.env.NODE_ENV === 'test') {
-    return fallbackList;
-  }
-
-  const keyId = cacheKeyForApiKey(apiKey);
-  const cached = discoveredTextModelsCache.get(keyId);
-  if (cached && cached.expiresAt > Date.now()) {
-    return cached.models;
-  }
-
-  try {
-    const discovered = await discoverGeminiModels(apiKey, 2500);
-    if (discovered.textModels.length > 0) {
-      const ranked = rankTextModels(discovered.textModels, config.textModel);
-      discoveredTextModelsCache.set(keyId, {
-        models: ranked,
-        expiresAt: Date.now() + MODEL_CACHE_TTL_MS,
-      });
-      return ranked;
-    }
-  } catch {
-    // Discovery fehlgeschlagen oder Timeout -> schnell auf bekannte Standardmodelle zurückfallen
-  }
-
-  discoveredTextModelsCache.set(keyId, {
-    models: fallbackList,
-    expiresAt: Date.now() + 60 * 1000,
-  });
-  return fallbackList;
-}
-
-function updateCachedModelOrder(
-  apiKey: string | undefined,
-  workingModel?: string,
-  unavailableModel?: string
-): void {
-  if (!apiKey?.trim()) return;
-  const keyId = cacheKeyForApiKey(apiKey.trim());
-  const cached = discoveredTextModelsCache.get(keyId);
-  if (!cached) return;
-
-  let next = cached.models;
-  if (unavailableModel) {
-    next = next.filter((m) => m !== unavailableModel);
-  }
-  if (workingModel) {
-    next = [workingModel, ...next.filter((m) => m !== workingModel)];
-  }
-  if (next.length > 0) {
-    discoveredTextModelsCache.set(keyId, {
-      models: next,
-      expiresAt: cached.expiresAt,
+      redirect: 'error',
+      signal: combined,
     });
+    if (!res.ok) {
+      await res.body?.cancel();
+      throw Object.assign(new Error(`OpenAI HTTP ${res.status}`), { status: res.status });
+    }
+    const body = await res.json() as { choices?: Array<{ message?: { content?: string } }> };
+    const content = body.choices?.[0]?.message?.content?.trim();
+    if (!content) throw new Error('Leere Modellantwort von OpenAI erhalten.');
+    return content;
+  };
+  try {
+    return await Promise.race([call(), timedOut]);
+  } finally {
+    clearTimeout(timer!);
   }
 }
 
 async function executeWithModelFallback<T>(options: {
   config: ServerConfig;
-  overrideApiKey?: string;
-  maxCandidates?: number;
+  primaryModel: string;
   totalBudgetMs: number;
-  contextLabel: string;
   runAttempt: (model: string, remainingMs: number) => Promise<T>;
 }): Promise<T> {
-  const {
-    config,
-    overrideApiKey,
-    maxCandidates = 6,
-    totalBudgetMs,
-    contextLabel,
-    runAttempt,
-  } = options;
-
-  const modelCandidates = (
-    await getPrioritizedTextModels(config, overrideApiKey)
-  ).slice(0, maxCandidates);
-  const apiKey = overrideApiKey?.trim() || config.geminiApiKey;
+  const { config, primaryModel, totalBudgetMs, runAttempt } = options;
+  const fallbacks = config.deployment
+    ? [config.textFallbackModel]
+    : ['gpt-4.1-mini', 'gpt-4.1', 'gpt-4o-mini'];
+  const candidates = [...new Set([primaryModel, ...fallbacks])].filter(
+    (model): model is string => Boolean(model)
+  );
   const deadlineAt = Date.now() + totalBudgetMs;
 
-  let lastError: unknown = null;
-
-  for (const model of modelCandidates) {
-    const remainingMs = deadlineAt - Date.now();
-    if (remainingMs <= 10) break;
-
+  for (const [index, model] of candidates.entries()) {
     try {
-      const result = await runAttempt(model, remainingMs);
-      updateCachedModelOrder(apiKey, model);
-      return result;
-    } catch (err) {
-      lastError = err;
-      const rawMsg = err instanceof Error ? err.message : String(err);
-      const lower = rawMsg.toLowerCase();
-      console.error(`[CareSim] ${contextLabel} über Modell "${model}" fehlgeschlagen:`, rawMsg);
-
-      if (
-        lower.includes('invalid_api_key') ||
-        lower.includes('incorrect api key') ||
-        lower.includes('api key not valid') ||
-        lower.includes('401') ||
-        lower.includes('403') ||
-        lower.includes('permission') ||
-        lower.includes('unauthenticated') ||
-        lower.includes('no credits remaining') ||
-        lower.includes('insufficient_quota') ||
-        lower.includes('billing')
-      ) {
-        throw err;
-      }
-
-      if (
-        lower.includes('404') ||
-        lower.includes('model_not_found') ||
-        lower.includes('does not exist') ||
-        lower.includes('not found') ||
-        lower.includes('no longer available')
-      ) {
-        updateCachedModelOrder(apiKey, undefined, model);
-      }
+      return await runAttempt(model, Math.max(1, deadlineAt - Date.now()));
+    } catch (error) {
+      const status = (error as { status?: number }).status;
+      if (status !== 404 || index === candidates.length - 1 || Date.now() >= deadlineAt) throw error;
     }
   }
-
-  throw lastError instanceof Error
-    ? lastError
-    : new Error(`${contextLabel} konnte über kein OpenAI-Modell abgeschlossen werden.`);
+  throw new Error('Kein OpenAI-Textmodell konfiguriert.');
 }
 
 export async function generatePatientTextTurn(
@@ -350,7 +199,8 @@ export async function generatePatientTextTurn(
   scenario: ScenarioDefinition,
   state: GameState,
   traineeMessage: string,
-  overrideApiKey?: string
+  overrideApiKey?: string,
+  signal?: AbortSignal
 ): Promise<TextTurnAiResult> {
   const apiKey = resolveOpenAiApiKey(config, overrideApiKey);
   if (!apiKey) {
@@ -367,10 +217,8 @@ export async function generatePatientTextTurn(
 
   return executeWithModelFallback({
     config,
-    overrideApiKey,
-    maxCandidates: 6,
-    totalBudgetMs: 18000,
-    contextLabel: 'KI-Textdialog',
+    primaryModel: config.textModel,
+    totalBudgetMs: config.deployment?.chatTimeoutMs ?? 8000,
     runAttempt: async (model, remainingMs) => {
       const rawText = await callOpenAiChatWithTimeout(
         apiKey,
@@ -387,7 +235,8 @@ export async function generatePatientTextTurn(
             },
           ],
         },
-        Math.min(8000, remainingMs)
+        remainingMs,
+        signal
       );
 
       const cleaned = rawText
@@ -416,7 +265,8 @@ export async function generateDebriefNarrative(
   config: ServerConfig,
   _scenario: ScenarioDefinition,
   debrief: DebriefingResult,
-  overrideApiKey?: string
+  overrideApiKey?: string,
+  signal?: AbortSignal
 ): Promise<string> {
   const apiKey = resolveOpenAiApiKey(config, overrideApiKey);
   if (!apiKey) {
@@ -425,10 +275,8 @@ export async function generateDebriefNarrative(
 
   return executeWithModelFallback({
     config,
-    overrideApiKey,
-    maxCandidates: 6,
-    totalBudgetMs: 16000,
-    contextLabel: 'KI-Zusammenfassung',
+    primaryModel: config.evaluationModel ?? config.textModel,
+    totalBudgetMs: config.deployment?.chatTimeoutMs ?? 8000,
     runAttempt: async (model, remainingMs) => {
       return await callOpenAiChatWithTimeout(
         apiKey,
@@ -451,7 +299,8 @@ export async function generateDebriefNarrative(
             },
           ],
         },
-        Math.min(8000, remainingMs)
+        remainingMs,
+        signal
       );
     },
   });
@@ -484,7 +333,8 @@ export async function evaluateEmpathyAndCommunication(
   scenario: ScenarioDefinition,
   state: GameState,
   overrideApiKey?: string,
-  perAttemptTimeoutMs = 15000
+  perAttemptTimeoutMs = config.deployment?.evaluationTimeoutMs ?? 15000,
+  signal?: AbortSignal
 ): Promise<EmpathyEvaluation> {
   const apiKey = resolveOpenAiApiKey(config, overrideApiKey);
   if (!apiKey) {
@@ -568,10 +418,8 @@ export async function evaluateEmpathyAndCommunication(
 
   return executeWithModelFallback({
     config,
-    overrideApiKey,
-    maxCandidates: 6,
-    totalBudgetMs,
-    contextLabel: 'KI-Empathie-Auswertung',
+    primaryModel: config.evaluationModel ?? config.textModel,
+    totalBudgetMs: config.deployment ? perAttemptTimeoutMs : totalBudgetMs,
     runAttempt: async (model, remainingMs) => {
       const rawText = await callOpenAiChatWithTimeout(
         apiKey,
@@ -582,7 +430,8 @@ export async function evaluateEmpathyAndCommunication(
           jsonMode: true,
           messages: [{ role: 'user', content: evaluationPrompt }],
         },
-        Math.min(perAttemptTimeoutMs, remainingMs)
+        Math.min(perAttemptTimeoutMs, remainingMs),
+        signal
       );
 
       const cleanedJson = rawText

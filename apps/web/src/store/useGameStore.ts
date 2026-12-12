@@ -12,6 +12,9 @@ import { ProgressiveAudioEngine } from '../audio/audioEngine';
 import { Mp4StreamPlayer } from '../audio/mp4StreamPlayer';
 import type { AvatarMode, AvatarSpeechState } from '../avatar/types';
 
+export const isStandalone = apiClient.allowsBrowserKey;
+export const unavailableKiMessage = 'Die KI-Verbindung ist serverseitig nicht verfügbar. Bitte wenden Sie sich an die Veranstaltungsbetreuung.';
+
 export type AppView = 'start' | 'scenarios' | 'simulation' | 'debriefing';
 
 interface LiveErrorInfo {
@@ -114,7 +117,7 @@ export function hasReadyApiCredentials(state: {
   return Boolean(
     state.capabilities?.hasGeminiApiKey ||
       state.capabilities?.hasVertexAiConfig ||
-      (state.byokEnabled && state.byokVerified && state.byokApiKey.trim().length >= 10)
+      (isStandalone && state.byokEnabled && state.byokVerified && state.byokApiKey.trim().length >= 10)
   );
 }
 
@@ -157,7 +160,7 @@ function loadByokFromSessionStorage(): { enabled: boolean; key: string; verified
 }
 
 const initialByok =
-  typeof window !== 'undefined'
+  isStandalone && typeof window !== 'undefined'
     ? loadByokFromSessionStorage()
     : { enabled: false, key: '', verified: false };
 
@@ -185,7 +188,7 @@ function getEffectiveByokKey(st: {
   byokEnabled: boolean;
   byokApiKey: string;
 }): string | undefined {
-  if (!st.byokEnabled) return undefined;
+  if (!isStandalone || !st.byokEnabled) return undefined;
   const trimmed = st.byokApiKey.trim();
   return trimmed.length >= 10 ? trimmed : undefined;
 }
@@ -202,6 +205,7 @@ const initialTraineeName =
   typeof window !== 'undefined' ? loadTraineeNameFromLocalStorage() : '';
 
 function cleanupMediaAndSockets(set: (p: Partial<CareSimStoreState>) => void): void {
+  mediaGeneration++;
   if (wsInstance) {
     try {
       wsInstance.onopen = null;
@@ -209,7 +213,7 @@ function cleanupMediaAndSockets(set: (p: Partial<CareSimStoreState>) => void): v
       wsInstance.onerror = null;
       wsInstance.onclose = null;
       if (wsInstance.readyState === 0 || wsInstance.readyState === 1) {
-        wsInstance.send(JSON.stringify({ type: 'stop' }));
+        if (wsInstance.readyState === 1) wsInstance.send(JSON.stringify({ type: 'stop' }));
         wsInstance.close(1000, 'Client cleanup');
       }
     } catch {
@@ -231,6 +235,41 @@ function cleanupMediaAndSockets(set: (p: Partial<CareSimStoreState>) => void): v
     liveStatusText: 'Getrennt',
     hasReceivedVideoFrame: false,
   });
+}
+
+let simulationController = new AbortController();
+let mediaGeneration = 0;
+const transcriptWrites = new Map<string, Set<Promise<unknown>>>();
+
+function changeSimulation(): AbortSignal {
+  simulationController.abort();
+  simulationController = new AbortController();
+  return simulationController.signal;
+}
+
+function persistTranscript(sessionId: string, entry: Parameters<typeof apiClient.appendTranscript>[1]): void {
+  const writes = transcriptWrites.get(sessionId) ?? new Set();
+  transcriptWrites.set(sessionId, writes);
+  const write = apiClient.appendTranscript(sessionId, entry).catch(() => undefined).finally(() => {
+    writes.delete(write);
+    if (!writes.size) transcriptWrites.delete(sessionId);
+  });
+  writes.add(write);
+}
+
+async function finishStandaloneVoice(sessionId: string, signal: AbortSignal): Promise<void> {
+  const socket = wsInstance as (WebSocket & { finish?: () => Promise<boolean> }) | null;
+  audioEngineSingleton?.stopMicCapture();
+  await socket?.finish?.();
+  if (signal.aborted) return;
+  await Promise.all(transcriptWrites.get(sessionId) ?? []);
+
+}
+
+function newestState(current: GameState | null, incoming: GameState): GameState {
+  return current?.sessionId === incoming.sessionId && (current.revision ?? 0) > (incoming.revision ?? 0)
+    ? current
+    : incoming;
 }
 
 export const useGameStore = create<CareSimStoreState>((set, get) => ({
@@ -298,12 +337,14 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
   setCustomAvatar: (base64, mime) =>
     set({ customAvatarBase64: base64, customAvatarMimeType: mime }),
   setByokConfig: (enabled, key, verified = false) => {
+    if (!isStandalone) return;
     const cleanKey = enabled ? key.trim() : '';
     const isVerified = Boolean(enabled && cleanKey.length >= 10 && verified);
     persistByokToSessionStorage(enabled, cleanKey, isVerified);
     set({ byokEnabled: enabled, byokApiKey: cleanKey, byokVerified: isVerified });
   },
   verifyAndSaveByokKey: async (rawKey) => {
+    if (!isStandalone) return { ok: false, message: unavailableKiMessage };
     const trimmed = rawKey.trim();
     if (trimmed.length < 10) {
       return {
@@ -391,6 +432,7 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
   clearDebriefError: () => set({ debriefError: null }),
 
   bootstrap: async () => {
+    if (get().loading) return;
     set({ loading: true, globalError: null });
     try {
       const [health, scenRes, sessRes] = await Promise.all([
@@ -426,16 +468,19 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
     const st = get();
     if (!hasReadyApiCredentials(st)) {
       set({
-        globalError:
-          'Bitte geben Sie zuerst einen funktionierenden OpenAI API-Schlüssel in den Einstellungen ein und testen Sie die Verbindung.',
-        settingsOpen: true,
+        globalError: isStandalone
+          ? 'Bitte geben Sie zuerst einen funktionierenden OpenAI API-Schlüssel in den Einstellungen ein und testen Sie die Verbindung.'
+          : unavailableKiMessage,
+        settingsOpen: isStandalone,
       });
       return;
     }
 
+    const signal = changeSimulation();
     cleanupMediaAndSockets(set);
     set({
       loading: true,
+      isSendingChat: false,
       globalError: null,
       debriefError: null,
       liveError: null,
@@ -454,6 +499,7 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
         getEffectiveByokKey(st)
       );
 
+      if (signal.aborted) return;
       // Wichtig: Sitzung startet bewusst im Status READY (Patientenübergabe / Patientenblatt).
       // Erst nach Übernahme der Übergabe starten Dialog, Stimme & Maßnahmen.
       set({
@@ -467,6 +513,7 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
 
       await get().refreshPastSessions();
     } catch (err) {
+      if (signal.aborted) return;
       set({
         loading: false,
         globalError:
@@ -477,6 +524,7 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
 
   beginSimulation: async () => {
     const st = get();
+    const signal = simulationController.signal;
     const gs = st.gameState;
     const scenario = st.activeScenario;
     if (!gs || !scenario) return;
@@ -492,11 +540,13 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
           source: 'SYSTEM',
         });
         currentState = started.state;
-        set({ gameState: currentState });
+        if (signal.aborted) return;
+        set({ gameState: newestState(get().gameState, currentState) });
       }
 
-      await get().connectLiveVoice();
+      if (isStandalone) await get().connectLiveVoice();
     } catch (err) {
+      if (signal.aborted) return;
       set({
         globalError:
           err instanceof Error ? err.message : 'Simulation konnte nicht gestartet werden.',
@@ -506,9 +556,12 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
 
   pauseSimulation: async () => {
     const st = get();
+    const signal = simulationController.signal;
     const gs = st.gameState;
-    if (!gs) return;
+    if (!gs || get().loading) return;
     const wasLive = st.liveStatus === 'connected' || st.liveStatus === 'connecting';
+    await Promise.all(transcriptWrites.get(gs.sessionId) ?? []);
+    if (signal.aborted) return;
     cleanupMediaAndSockets(set);
     set({ wasLiveBeforePause: wasLive });
     try {
@@ -516,8 +569,9 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
         type: 'SESSION_PAUSED',
         source: 'SYSTEM',
       });
+      if (signal.aborted) return;
       set({
-        gameState: res.state,
+        gameState: newestState(get().gameState, res.state),
         liveStatusText: 'Simulation pausiert (Fortschritt gespeichert)',
       });
     } catch {
@@ -527,8 +581,9 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
 
   resumeSimulation: async () => {
     const st = get();
+    const signal = simulationController.signal;
     const gs = st.gameState;
-    if (!gs) return;
+    if (!gs || get().loading) return;
     getAudioEngine(set, get).unlockFromUserGesture();
     const shouldReconnectLive = st.wasLiveBeforePause;
     set({ wasLiveBeforePause: false });
@@ -537,8 +592,9 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
         type: 'SESSION_RESUMED',
         source: 'SYSTEM',
       });
+      if (signal.aborted) return;
       set({
-        gameState: res.state,
+        gameState: newestState(get().gameState, res.state),
         liveStatusText: shouldReconnectLive
           ? 'Verbindung wird ab Pausenstand fortgesetzt…'
           : 'Bereit zum Fortsetzen',
@@ -552,16 +608,18 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
   },
 
   executeAction: async (action) => {
+    const signal = simulationController.signal;
     const gs = get().gameState;
-    if (!gs) return;
+    if (!gs || get().loading) return;
     try {
       const res = await apiClient.submitEvent(gs.sessionId, {
         type: action.eventType,
         actionId: action.id,
         source: 'USER_ACTION',
       });
+      if (signal.aborted) return;
       set({
-        gameState: res.state,
+        gameState: newestState(get().gameState, res.state),
         lastActionNotice: res.accepted
           ? res.unlockedObservation || res.patientReaction || action.didacticHint
           : res.rejectionReason || 'Aktion nicht möglich.',
@@ -577,7 +635,7 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
             includeEmpathyEvaluation: true,
             includeAiNarrative: false,
             localByokApiKey: getEffectiveByokKey(get()),
-          });
+          }, signal);
           finalDebrief = evalRes.debriefing;
           if (evalRes.state) {
             finalState = evalRes.state;
@@ -588,8 +646,9 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
               ? evalErr.message
               : 'KI-Empathie-Auswertung konnte nicht geladen werden.';
         }
+        if (signal.aborted) return;
         set({
-          gameState: finalState,
+          gameState: newestState(get().gameState, finalState),
           debriefing: finalDebrief,
           debriefError: evalErrorMsg,
           view: 'debriefing',
@@ -597,6 +656,7 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
         await get().refreshPastSessions();
       }
     } catch (err) {
+      if (signal.aborted) return;
       set({
         lastActionNotice:
           err instanceof Error ? err.message : 'Fehler bei Aktionsausführung.',
@@ -605,16 +665,18 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
   },
 
   submitDocumentation: async (text) => {
+    const signal = simulationController.signal;
     const gs = get().gameState;
-    if (!gs) return { accepted: false, reason: 'Keine aktive Sitzung.' };
+    if (!gs || get().loading) return { accepted: false, reason: 'Keine aktive Sitzung.' };
     try {
       const res = await apiClient.submitEvent(gs.sessionId, {
         type: 'DOCUMENTATION_SUBMITTED',
         documentationText: text,
         source: 'USER_ACTION',
       });
+      if (signal.aborted) return { accepted: false };
       set({
-        gameState: res.state,
+        gameState: newestState(get().gameState, res.state),
         lastActionNotice: res.accepted
           ? `Pflegedokumentation gespeichert (+${res.pointsDelta} XP).`
           : res.rejectionReason || 'Dokumentation abgelehnt.',
@@ -628,15 +690,22 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
 
   sendTextTurn: async (message, inputMethod = 'text') => {
     const st = get();
+    const signal = simulationController.signal;
     const gs = st.gameState;
-    if (!gs || !message.trim() || st.isSendingChat) return;
+    if (!gs || !message.trim() || st.isSendingChat || st.loading) return;
 
     getAudioEngine(set, get).unlockFromUserGesture();
 
     // Wenn eine Live-WebSocket-Sitzung aktiv ist, Text direkt über Live-Audio schicken
     if (wsInstance && wsInstance.readyState === 1 && st.liveStatus === 'connected') {
+      if (wsInstance.bufferedAmount > 128 * 1024) return;
       const cleanText = message.trim();
       const source = inputMethod === 'voice' ? 'voice' : 'text';
+      if (!isStandalone) {
+        set({ speechState: 'thinking' });
+        wsInstance.send(JSON.stringify({ type: 'text', text: cleanText }));
+        return;
+      }
       set({
         speechState: 'thinking',
         gameState: {
@@ -654,13 +723,7 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
         },
       });
       wsInstance.send(JSON.stringify({ type: 'text', text: cleanText }));
-      apiClient
-        .appendTranscript(gs.sessionId, {
-          speaker: 'trainee',
-          text: cleanText,
-          source,
-        })
-        .catch(() => {});
+      persistTranscript(gs.sessionId, { speaker: 'trainee', text: cleanText, source });
       return;
     }
 
@@ -670,19 +733,21 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
         message: message.trim(),
         inputMethod,
         localByokApiKey: getEffectiveByokKey(st),
-      });
+      }, signal);
 
+      if (signal.aborted) return;
       set({
-        gameState: res.state,
+        gameState: newestState(get().gameState, res.state),
         isSendingChat: false,
         speechState: 'idle',
         activeModelName: res.modelUsed ?? null,
       });
 
-      if (get().voiceOutputEnabled && !get().isMuted && res.replyText) {
+      if (get().gameState?.status === 'ACTIVE' && get().voiceOutputEnabled && !get().isMuted && res.replyText) {
         getAudioEngine(set, get).speakLocalBrowserVoice(res.replyText);
       }
     } catch (err) {
+      if (signal.aborted) return;
       set({
         isSendingChat: false,
         speechState: 'error',
@@ -698,11 +763,12 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
   connectLiveVoice: async () => {
     const st = get();
     const gs = st.gameState;
-    if (!gs) return;
+    if (!gs || st.loading || gs.status !== 'ACTIVE' || st.liveStatus === 'connecting' || st.isSendingChat) return;
 
     const engine = getAudioEngine(set, get);
     engine.unlockFromUserGesture();
     cleanupMediaAndSockets(set);
+    const generation = mediaGeneration;
     set({
       liveStatus: 'connecting',
       liveStatusText: 'Verbindung zur OpenAI Realtime API wird aufgebaut…',
@@ -711,6 +777,7 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
     });
 
     await engine.ensureContext();
+    if (generation !== mediaGeneration) return;
     engine.setVolume(st.volume);
     engine.setMuted(st.isMuted);
     set({ audioOutputBlocked: engine.getContextState() !== 'running' });
@@ -723,6 +790,7 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
       : new WebSocket(apiClient.buildLiveWsUrl(gs.sessionId));
     wsInstance = ws;
     let audioPlaybackChain: Promise<void> = Promise.resolve();
+    let queuedAudioChunks = 0;
 
     ws.onopen = () => {
       if (wsInstance !== ws) return;
@@ -731,12 +799,9 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
           type: 'init',
           avatarMode: get().avatarModePref,
           prebuiltAvatarName: get().prebuiltAvatarName,
-          customAvatarImageBase64: get().customAvatarBase64 ?? undefined,
-          customAvatarImageMimeType: get().customAvatarMimeType ?? undefined,
-          localByokApiKey:
-            get().byokEnabled && get().byokApiKey.trim().length >= 10
-              ? get().byokApiKey.trim()
-              : undefined,
+          customAvatarImageBase64: isStandalone ? get().customAvatarBase64 ?? undefined : undefined,
+          customAvatarImageMimeType: isStandalone ? get().customAvatarMimeType ?? undefined : undefined,
+          localByokApiKey: getEffectiveByokKey(get()),
           enableVoiceOutput: get().voiceOutputEnabled,
         })
       );
@@ -771,11 +836,11 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
         });
 
         // Nach erfolgreicher Aktivierung automatisch Mikrofon öffnen (falls noch nicht an)
-        if (status === 'ACTIVE' && !get().isMicActive) {
+        if (status === 'ACTIVE' && !get().loading && !get().isMicActive) {
           try {
             await engine.startMicCapture(
               (b64) => {
-                if (wsInstance === ws && ws.readyState === 1) {
+                if (wsInstance === ws && ws.readyState === 1 && ws.bufferedAmount < 128 * 1024) {
                   ws.send(
                     JSON.stringify({
                       type: 'audio',
@@ -787,11 +852,14 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
               },
               (lvl) => set({ micLevel: lvl })
             );
+            if (wsInstance !== ws) return;
             set({
               isMicActive: true,
               speechState: 'listening',
             });
           } catch (micErr) {
+            if (wsInstance !== ws || get().loading) return;
+            if (!isStandalone) cleanupMediaAndSockets(set);
             set({
               isMicActive: false,
               liveError: {
@@ -815,7 +883,8 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
           set({ hasReceivedVideoFrame: true, activeAvatarMode: 'native_video' });
           mp4StreamPlayer.pushBase64Chunk(data);
         } else {
-          if (get().voiceOutputEnabled && !get().isMuted) {
+          if (get().voiceOutputEnabled && !get().isMuted && queuedAudioChunks < 64) {
+            queuedAudioChunks++;
             audioPlaybackChain = audioPlaybackChain
               .then(async () => {
                 if (wsInstance !== ws) return;
@@ -826,7 +895,8 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
                   set({ audioOutputBlocked: false });
                 }
               })
-              .catch(() => {});
+              .catch(() => {})
+              .finally(() => { queuedAudioChunks--; });
           }
         }
         return;
@@ -844,11 +914,13 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
             : cleanChunk.startsWith(prev)
             ? cleanChunk
             : `${prev} ${cleanChunk}`;
-          set({ partialTraineeTranscript: merged });
+          set({ partialTraineeTranscript: merged.slice(0, 2000) });
         } else {
           const prev = get().partialPatientTranscript;
-          const merged = chunk.startsWith(prev) ? chunk : `${prev}${chunk}`;
-          set({ partialPatientTranscript: merged });
+          const merged = (isStandalone && msg.isPartial === false) || chunk.startsWith(prev)
+            ? chunk
+            : `${prev}${chunk}`;
+          set({ partialPatientTranscript: merged.slice(0, 2000) });
         }
         return;
       }
@@ -866,20 +938,20 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
       }
 
       if (msg.type === 'turn_complete') {
+        if (!isStandalone) {
+          set({ partialTraineeTranscript: '', partialPatientTranscript: '' });
+          return;
+        }
         const cur = get();
         const sid = cur.gameState?.sessionId;
         const traineeText = cur.partialTraineeTranscript.trim();
         const patientText = cur.partialPatientTranscript.trim();
 
         if (sid && traineeText) {
-          apiClient
-            .appendTranscript(sid, { speaker: 'trainee', text: traineeText, source: 'voice' })
-            .catch(() => {});
+          persistTranscript(sid, { speaker: 'trainee', text: traineeText, source: 'voice' });
         }
         if (sid && patientText) {
-          apiClient
-            .appendTranscript(sid, { speaker: 'patient', text: patientText, source: 'voice' })
-            .catch(() => {});
+          persistTranscript(sid, { speaker: 'patient', text: patientText, source: 'voice' });
         }
 
         if (sid && (traineeText || patientText) && cur.gameState) {
@@ -915,7 +987,9 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
 
       if (msg.type === 'game_state' && msg.state) {
         const incoming = msg.state as GameState;
-        const currentTranscript = get().gameState?.transcript ?? [];
+        const current = get().gameState;
+        if (!current || current.sessionId !== incoming.sessionId || newestState(current, incoming) === current) return;
+        const currentTranscript = isStandalone ? current.transcript : [];
         set({
           gameState: {
             ...incoming,
@@ -978,13 +1052,14 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
   },
 
   disconnectLiveVoice: () => {
-    cleanupMediaAndSockets(set);
+    if (!get().loading) cleanupMediaAndSockets(set);
   },
 
   toggleMicrophone: async () => {
     const st = get();
+    const ws = wsInstance;
     const gs = st.gameState;
-    if (!gs) return;
+    if (!gs || get().loading) return;
 
     const engine = getAudioEngine(set, get);
     engine.unlockFromUserGesture();
@@ -1004,8 +1079,8 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
       try {
         await engine.startMicCapture(
           (b64) => {
-            if (wsInstance && wsInstance.readyState === 1) {
-              wsInstance.send(
+            if (ws && wsInstance === ws && ws.readyState === 1 && ws.bufferedAmount < 128 * 1024) {
+              ws.send(
                 JSON.stringify({
                   type: 'audio',
                   mimeType: 'audio/pcm;rate=24000',
@@ -1016,8 +1091,10 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
           },
           (lvl) => set({ micLevel: lvl })
         );
+        if (wsInstance !== ws) return;
         set({ isMicActive: true, speechState: 'listening', liveError: null });
       } catch (err) {
+        if (wsInstance !== ws) return;
         set({
           liveError: {
             message:
@@ -1033,42 +1110,27 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
 
   finishAndOpenDebrief: async (includeAiNarrative = false, forceRefresh = false) => {
     const st = get();
+    const signal = simulationController.signal;
     const gs = st.gameState;
-    if (!gs) return;
+    if (!gs || st.loading) return;
 
-    const pendingTrainee = st.partialTraineeTranscript.trim();
-    const pendingPatient = st.partialPatientTranscript.trim();
-
-    cleanupMediaAndSockets(set);
+    if (!isStandalone) {
+      // Keep the relay open while the server drains recognized input and final responses.
+      audioEngineSingleton?.stopMicCapture();
+    }
     set({
       loading: true,
       globalError: null,
       debriefError: null,
-      partialTraineeTranscript: '',
-      partialPatientTranscript: '',
+      isMicActive: false,
       wasLiveBeforePause: false,
     });
 
     try {
-      if (pendingTrainee) {
-        await apiClient
-          .appendTranscript(gs.sessionId, {
-            speaker: 'trainee',
-            text: pendingTrainee,
-            source: 'voice',
-          })
-          .catch(() => {});
+      if (isStandalone) {
+        await finishStandaloneVoice(gs.sessionId, signal);
       }
-      if (pendingPatient) {
-        await apiClient
-          .appendTranscript(gs.sessionId, {
-            speaker: 'patient',
-            text: pendingPatient,
-            source: 'voice',
-          })
-          .catch(() => {});
-      }
-
+      if (signal.aborted) return;
       let latestState = gs;
       let fallbackDebrief = st.debriefing;
       if (gs.status !== 'COMPLETED' && gs.status !== 'FAILED') {
@@ -1076,27 +1138,34 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
           type: 'SCENARIO_COMPLETED',
           source: 'SYSTEM',
         });
+        if (signal.aborted) return;
         latestState = completedRes.state;
+        if (!completedRes.accepted && !completedRes.debriefing) {
+          throw new Error(completedRes.rejectionReason ?? 'Die Simulation konnte nicht abgeschlossen werden.');
+        }
         if (completedRes.debriefing) {
           fallbackDebrief = completedRes.debriefing;
         }
       }
 
+      cleanupMediaAndSockets(set);
+      set({ partialTraineeTranscript: '', partialPatientTranscript: '' });
       const byokKey = getEffectiveByokKey(get());
 
       try {
         const debriefRes = await apiClient.fetchDebriefing(gs.sessionId, {
-          includeEmpathyEvaluation: true,
-          includeAiNarrative,
+          includeEmpathyEvaluation: !latestState.liveTranscriptIncomplete,
+          includeAiNarrative: includeAiNarrative && !latestState.liveTranscriptIncomplete,
           forceRefresh,
           localByokApiKey: byokKey,
-        });
+        }, signal);
 
         const resolvedState =
           debriefRes.state ?? (await apiClient.getSession(gs.sessionId)).state;
 
+        if (signal.aborted) return;
         set({
-          gameState: resolvedState,
+          gameState: newestState(get().gameState, resolvedState),
           debriefing: debriefRes.debriefing,
           debriefError: null,
           view: 'debriefing',
@@ -1104,6 +1173,7 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
         });
         await get().refreshPastSessions();
       } catch (debriefErr) {
+        if (signal.aborted) return;
         const errMessage =
           debriefErr instanceof Error
             ? debriefErr.message
@@ -1122,6 +1192,7 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
             };
           }
         }
+        if (signal.aborted) return;
         if (sessionSnapshot.debriefing) {
           set({
             gameState: sessionSnapshot.state,
@@ -1139,13 +1210,14 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
         await get().refreshPastSessions();
       }
     } catch (err) {
+      if (signal.aborted) return;
       set({
         loading: false,
         globalError:
           err instanceof Error ? err.message : 'Auswertung konnte nicht geladen werden.',
       });
     } finally {
-      if (get().loading) {
+      if (!signal.aborted && get().loading) {
         set({ loading: false });
       }
     }
@@ -1162,6 +1234,7 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
   },
 
   openPastSessionDebrief: async (sessionId) => {
+    const signal = changeSimulation();
     cleanupMediaAndSockets(set);
     set({ loading: true, globalError: null, debriefError: null });
     try {
@@ -1171,16 +1244,16 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
       let finalState = state;
       let evalErrorMsg: string | null = null;
 
-      if (
+      if (!state.liveTranscriptIncomplete && (
         !debriefing?.empathyEvaluation ||
         debriefing.empathyEvaluation.evaluatedBy !== 'ai'
-      ) {
+      )) {
         try {
           const evalRes = await apiClient.fetchDebriefing(sessionId, {
             includeEmpathyEvaluation: true,
             includeAiNarrative: false,
             localByokApiKey: getEffectiveByokKey(st),
-          });
+          }, signal);
           finalDebrief = evalRes.debriefing;
           if (evalRes.state) {
             finalState = evalRes.state;
@@ -1192,6 +1265,7 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
               : 'KI-Empathie-Auswertung konnte nicht abgerufen werden.';
         }
       }
+      if (signal.aborted) return;
       set({
         activeScenario: scenario,
         gameState: finalState,
@@ -1201,6 +1275,7 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
         loading: false,
       });
     } catch (err) {
+      if (signal.aborted) return;
       set({
         loading: false,
         globalError:
@@ -1210,7 +1285,8 @@ export const useGameStore = create<CareSimStoreState>((set, get) => ({
   },
 
   exitToOverview: (targetView) => {
+    changeSimulation();
     cleanupMediaAndSockets(set);
-    set({ view: targetView, wasLiveBeforePause: false });
+    set({ view: targetView, loading: false, isSendingChat: false, wasLiveBeforePause: false });
   },
 }));

@@ -1,8 +1,6 @@
 import { defineConfig } from '@playwright/test';
-import os from 'node:os';
-import path from 'node:path';
 
-const e2eDataFile = path.join(os.tmpdir(), 'caresim-playwright-sessions.json');
+const port = Number(process.env.CARESIM_BROWSER_TEST_PORT || 3199);
 
 export default defineConfig({
   testDir: './e2e',
@@ -11,24 +9,17 @@ export default defineConfig({
   retries: 0,
   timeout: 45_000,
   use: {
-    baseURL: 'http://127.0.0.1:3199',
+    baseURL: `http://127.0.0.1:${port}`,
     channel: 'chrome',
     headless: true,
+    launchOptions: { args: ['--use-fake-device-for-media-stream'] },
     trace: 'retain-on-failure',
   },
-  webServer: {
-    command: `rm -f "${e2eDataFile}" && npm run build && node apps/server/dist/index.js`,
-    url: 'http://127.0.0.1:3199/api/health',
+  webServer: process.env.CARESIM_BROWSER_TEST_EXTERNAL === '1' ? undefined : {
+    command: 'npm run build && node scripts/browser-test-server.mjs',
+    url: `http://127.0.0.1:${port}/api/health`,
     reuseExistingServer: false,
     timeout: 60_000,
-    env: {
-      ...process.env,
-      PORT: '3199',
-      HOST: '127.0.0.1',
-      CARESIM_DATA_FILE: e2eDataFile,
-      GEMINI_API_KEY: '',
-      GOOGLE_CLOUD_PROJECT: '',
-      ENABLE_LIVE_AVATAR_VIDEO: 'false',
-    },
+    env: { OPENAI_API_KEY: '', CARESIM_MODE: 'server' },
   },
 });

@@ -1,10 +1,9 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import cors from '@fastify/cors';
 import fastifyStatic from '@fastify/static';
 import websocket from '@fastify/websocket';
-import Fastify, { type FastifyInstance } from 'fastify';
+import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import {
   applyGameEvent,
@@ -21,6 +20,7 @@ import { getServerCapabilities, loadServerConfig, type ServerConfig } from './co
 import {
   attachLiveWebSocketHandler,
   closeLiveBridgeForSession,
+  finishLiveBridgeForSession,
   notifyLiveSessionActionContext,
 } from './live/geminiLiveBridge.js';
 import {
@@ -29,6 +29,7 @@ import {
   generateDebriefNarrative,
   generatePatientTextTurn,
 } from './live/geminiTextClient.js';
+import { AiQueue, overloaded, rateLimit, ServiceError } from './capacity.js';
 import { SessionStore } from './storage/sessionStore.js';
 
 const AppendTranscriptSchema = z.object({
@@ -51,53 +52,164 @@ const TestApiKeySchema = z.object({
 export interface BuildAppOptions {
   config?: ServerConfig;
   store?: SessionStore;
+  connectRealtime?: Parameters<typeof attachLiveWebSocketHandler>[4];
 }
 
 export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyInstance> {
   const config = options.config ?? loadServerConfig();
-  const store = options.store ?? new SessionStore(config.dataFilePath);
+  const deployment = config.deployment;
+  const store = options.store ?? new SessionStore(config.dataFilePath, deployment);
+  await store.ready();
+  if (deployment) await store.prune();
 
-  const hasServerCreds = Boolean(config.geminiApiKey || config.googleCloudProject);
+  const hasServerCreds = Boolean(config.geminiApiKey);
+  const credentialsMessage = 'Die KI-Verbindung ist serverseitig nicht verfügbar. Bitte wenden Sie sich an die Veranstaltungsbetreuung.';
   const resolveLiveCredentials = (localByokApiKey?: string) => {
-    const byokKey = localByokApiKey?.trim() || undefined;
-    return {
-      byokKey,
-      hasCreds: Boolean(byokKey || hasServerCreds),
-    };
-  };
-
-  const classifyAiHttpError = (err: unknown) => {
-    const msg = err instanceof Error ? err.message : String(err);
-    const lower = msg.toLowerCase();
-    const isAuthError =
-      lower.includes('no_api_credentials') ||
-      lower.includes('401') ||
-      lower.includes('403') ||
-      lower.includes('invalid_api_key') ||
-      lower.includes('incorrect api key') ||
-      lower.includes('api key not valid') ||
-      lower.includes('permission');
-    const statusCode = isAuthError
-      ? 401
-      : lower.includes('429') ||
-          lower.includes('quota') ||
-          lower.includes('no credits') ||
-          lower.includes('billing')
-      ? 429
-      : 502;
-    return { msg, isAuthError, statusCode };
+    const byokKey = deployment ? undefined : localByokApiKey?.trim() || undefined;
+    return { byokKey, hasCreds: Boolean(byokKey || hasServerCreds) };
   };
 
   const app = Fastify({
-    logger: process.env.NODE_ENV !== 'test',
+    logger: false,
+    trustProxy: false,
+    bodyLimit: 16_384,
+    requestTimeout: 15_000,
+    connectionTimeout: 110_000,
+  });
+  const aiQueue = deployment && new AiQueue(
+    deployment.aiConcurrency, deployment.aiQueueSize, deployment.aiQueueTimeoutMs
+  );
+  const allowHttp = deployment && rateLimit(deployment.httpRpm);
+  const allowLiveStart = deployment && rateLimit(deployment.liveStartsPerMinute);
+  const aiSessions = new Map<string, AbortController>();
+  const liveSockets = new Map<string, Parameters<typeof attachLiveWebSocketHandler>[0]>();
+  const finishingSessions = new Set<string>();
+  const secureCookie = deployment?.publicOrigin?.startsWith('https://') ?? false;
+  const cookieName = secureCookie ? '__Host-caresim_owner' : 'caresim_owner';
+
+  function owner(request: FastifyRequest, reply?: FastifyReply): string | undefined {
+    if (!deployment) return undefined;
+    const token = request.headers.cookie?.split(';').map((part) => part.trim())
+      .find((part) => part.startsWith(`${cookieName}=`))?.slice(cookieName.length + 1);
+    const validToken = token && /^[A-Za-z0-9_-]{43}$/.test(token) ? token : undefined;
+    if (!reply) return validToken ? createHash('sha256').update(validToken).digest('hex') : '';
+    const browserToken = validToken ?? randomBytes(32).toString('base64url');
+    reply.header('Set-Cookie', `${cookieName}=${browserToken}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${
+      Math.max(deployment.resultTtlMs, deployment.sessionTtlMs) / 1000
+    }${secureCookie ? '; Secure' : ''}`);
+    return createHash('sha256').update(browserToken).digest('hex');
+  }
+
+  function allowOrigin(request: FastifyRequest, required = false): boolean {
+    const origin = request.headers.origin;
+    if (request.headers['sec-fetch-site'] === 'cross-site') return false;
+    if (!origin) return !required;
+    if (deployment?.publicOrigin) return origin === deployment.publicOrigin;
+    return /^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/.test(origin)
+      && origin === `http://${request.headers.host}`;
+  }
+
+  async function runAi<T>(
+    sessionId: string, reply: FastifyReply, run: (signal: AbortSignal) => Promise<T>
+  ): Promise<T> {
+    if (aiSessions.has(sessionId)) {
+      throw new ServiceError(409, 'AI_IN_PROGRESS', 'Eine KI-Anfrage für diese Simulation läuft bereits.');
+    }
+    const controller = new AbortController();
+    aiSessions.set(sessionId, controller);
+    const abort = () => controller.abort();
+    reply.raw.once('close', abort);
+    if (reply.raw.destroyed) abort();
+    try {
+      return await (aiQueue ? aiQueue.run(controller.signal, () => run(controller.signal)) : run(controller.signal));
+    } finally {
+      reply.raw.off('close', abort);
+      aiSessions.delete(sessionId);
+    }
+  }
+
+  app.setErrorHandler((err, _request, reply) => {
+    if (err instanceof ServiceError) {
+      if (err.status === 503 || err.status === 429) reply.header('Retry-After', '5');
+      return reply.code(err.status).send({ error: err.code, message: err.message });
+    }
+    const error = err as Error & { status?: number; statusCode?: number };
+    if (error.message === 'SESSION_NOT_FOUND') {
+      return reply.code(404).send({ error: 'SESSION_NOT_FOUND', message: 'Sitzung nicht gefunden.' });
+    }
+    if (error.message === 'TRANSCRIPT_LIMIT') {
+      return reply.code(409).send({ error: 'SESSION_LIMIT',
+        message: 'Das Gesprächslimit ist erreicht. Die Simulation kann ausgewertet werden.' });
+    }
+    if (error.message === 'SESSION_CAPACITY' || error.message === 'SESSION_STORE_BUSY') {
+      return reply.code(503).header('Retry-After', '5').send({ error: 'SERVER_BUSY', message: overloaded().message });
+    }
+    const status = error.status ?? error.statusCode;
+    if (status === 401 || status === 403 || error.message === 'NO_API_CREDENTIALS') {
+      return reply.code(401).send({ error: 'MISSING_API_CREDENTIALS', message: credentialsMessage });
+    }
+    if (status === 429) {
+      return reply.code(429).header('Retry-After', '5').send({
+        error: 'AI_LIMIT', message: 'OpenAI-Kontingent oder Anfragegrenze erreicht. Bitte in Kürze erneut versuchen.',
+      });
+    }
+    if (status === 400 || status === 413 || status === 415) {
+      return reply.code(status).send({ error: 'INVALID_REQUEST', message: 'Anfrageformat oder -größe ungültig.' });
+    }
+    const isAi = /\/(chat|debrief)$/.test(_request.routeOptions.url ?? '');
+    return reply.code(isAi ? 502 : 500).send({
+      error: isAi ? 'AI_UNAVAILABLE' : 'SERVER_ERROR',
+      message: isAi
+        ? 'Die KI-Anfrage konnte gerade nicht abgeschlossen werden. Bitte erneut versuchen.'
+        : 'Die Serveranfrage konnte nicht abgeschlossen werden.',
+    });
+  });
+  await app.register(websocket, {
+    options: { maxPayload: 16_384 },
+    errorHandler(_error, socket) { socket.terminate(); },
+    preClose(done) {
+      for (const controller of aiSessions.values()) controller.abort();
+      for (const id of liveSockets.keys()) closeLiveBridgeForSession(id);
+      for (const client of this.websocketServer.clients) client.terminate();
+      this.websocketServer.close();
+      done();
+    },
   });
 
-  await app.register(cors, {
-    origin: true,
-    credentials: true,
-  });
-
-  await app.register(websocket);
+  if (deployment) {
+    app.addHook('onRequest', async (request, reply) => {
+      const route = request.routeOptions.url ?? '';
+      if (!route.startsWith('/api/') && !route.startsWith('/ws/')) return;
+      reply.header('Cache-Control', 'no-store');
+      if (route === '/api/health') return;
+      const isLive = route.startsWith('/ws/');
+      if (!allowOrigin(request, isLive)) {
+        throw new ServiceError(403, 'ORIGIN_DENIED', 'Diese Herkunft ist für CareSim AI nicht zugelassen.');
+      }
+      if (!isLive && !allowHttp!()) {
+        throw new ServiceError(429, 'SERVER_BUSY', 'Zu viele Anfragen. Bitte in Kürze erneut versuchen.');
+      }
+      const params = request.params as { id?: string; sessionId?: string };
+      const id = params.id ?? params.sessionId;
+      if (id && !await store.get(id, owner(request))) throw new Error('SESSION_NOT_FOUND');
+      if (id && finishingSessions.has(id) && (request.method === 'POST' || isLive)) {
+        throw new ServiceError(409, 'SESSION_FINISHING', 'Die Simulation wird gerade abgeschlossen.');
+      }
+      if (isLive && id) {
+        const state = await store.get(id, owner(request));
+        if (state?.status !== 'ACTIVE') {
+          throw new ServiceError(409, 'SESSION_INACTIVE', 'Die Simulation ist gerade nicht aktiv.');
+        }
+      }
+    });
+    const prune = setInterval(() => {
+      void store.prune().then((ids) => ids.forEach(closeLiveBridgeForSession)).catch(() => {
+        console.error('Die CareSim-Sitzungsbereinigung ist fehlgeschlagen.');
+      });
+    }, 60_000);
+    prune.unref();
+    app.addHook('onClose', async () => { clearInterval(prune); });
+  }
 
   // Gesundheits- und Fähigkeitsstatus (ohne geheime Schlüssel preiszugeben!)
   app.get('/api/health', async () => {
@@ -115,8 +227,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   });
 
   // Bisherige Durchläufe (datensparsam: nur fiktive Übungsstatistiken)
-  app.get('/api/sessions', async () => {
-    const summaries = await store.listSummaries();
+  app.get('/api/sessions', async (request, reply) => {
+    const summaries = await store.listSummaries(owner(request, reply));
     return { sessions: summaries };
   });
 
@@ -143,8 +255,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     if (!hasCreds) {
       return reply.code(401).send({
         error: 'MISSING_API_CREDENTIALS',
-        message:
-          'Für den Start einer Simulation ist ein funktionierender Gemini API-Schlüssel erforderlich. Bitte unter „Einstellungen“ eingeben und testen.',
+        message: credentialsMessage,
       });
     }
 
@@ -156,7 +267,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       Date.now(),
       parsed.data.traineeName
     );
-    await store.save(initialState);
+    await store.save(initialState, owner(request, reply));
 
     return reply.code(201).send({
       state: initialState,
@@ -218,7 +329,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       }
 
       const event: GameEvent = {
-        id: `ev_${randomUUID()}`,
+        id: parsed.data.requestId ?? `ev_${randomUUID()}`,
         sessionId: state.sessionId,
         type: parsed.data.type,
         actionId: parsed.data.actionId,
@@ -229,11 +340,26 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         timestamp: Date.now(),
       };
 
-      const result = applyGameEvent(scenario, state, event);
-
-      if (result.accepted) {
-        // Falls eine Aktion eine Patientenreaktion auslöst, im Transkript festhalten (außer bei Live-Audio, dort spricht ggf. die Rolle)
-        if (result.patientReaction && state.mode === 'local') {
+      if (deployment && !['SESSION_STARTED', 'SESSION_PAUSED', 'SESSION_RESUMED',
+        'ACTION_SELECTED', 'OBSERVATION_COMPLETED', 'DOCUMENTATION_SUBMITTED',
+        'SCENARIO_COMPLETED'].includes(event.type)) {
+        throw new ServiceError(400, 'INVALID_EVENT', 'Dieses Spielereignis ist serverintern.');
+      }
+      const endsLiveRun = deployment && liveSockets.has(state.sessionId) &&
+        (event.type === 'SCENARIO_COMPLETED' ||
+          (event.type === 'ACTION_SELECTED' && applyGameEvent(scenario, state, event).state.status === 'FAILED'));
+      if (finishingSessions.has(state.sessionId)) {
+        throw new ServiceError(409, 'SESSION_FINISHING', 'Die Simulation wird gerade abgeschlossen.');
+      }
+      const apply = (speechComplete: boolean) => store.update(state.sessionId, (latest) => {
+        if (deployment && latest.eventHistory.length >= 200 && event.type !== 'SCENARIO_COMPLETED') {
+          throw new ServiceError(409, 'SESSION_LIMIT', 'Das Aktionslimit dieser Simulation ist erreicht.');
+        }
+        const result = applyGameEvent(scenario, latest, event);
+        if (!speechComplete && result.accepted) {
+          result.state = { ...result.state, liveTranscriptIncomplete: true };
+        }
+        if (result.accepted && result.patientReaction && latest.mode === 'local') {
           result.state.transcript.push({
             id: `tr_act_${randomUUID()}`,
             speaker: 'patient',
@@ -242,8 +368,22 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
             source: 'local',
           });
         }
-        await store.save(result.state);
+        return result;
+      });
 
+      let result: Awaited<ReturnType<typeof apply>>;
+      if (endsLiveRun) {
+        finishingSessions.add(state.sessionId);
+        try {
+          result = await apply(await finishLiveBridgeForSession(state.sessionId));
+        } finally {
+          finishingSessions.delete(state.sessionId);
+        }
+      } else {
+        result = await apply(true);
+      }
+
+      if (result.accepted) {
         if (
           (event.type === 'ACTION_SELECTED' || event.type === 'OBSERVATION_COMPLETED') &&
           event.actionId
@@ -261,7 +401,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           }
         }
 
-        if (result.state.status === 'COMPLETED' || result.state.status === 'FAILED') {
+        if (['PAUSED', 'COMPLETED', 'FAILED'].includes(result.state.status)) {
           closeLiveBridgeForSession(state.sessionId);
         }
       }
@@ -323,89 +463,66 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
 
       const { message, inputMethod, localByokApiKey } = parsed.data;
       const { byokKey, hasCreds } = resolveLiveCredentials(localByokApiKey);
-      if (!hasCreds) {
-        return reply.code(401).send({
-          error: 'MISSING_API_CREDENTIALS',
-          message:
-            'Für den KI-Patientendialog ist ein funktionierender OpenAI API-Schlüssel erforderlich. Bitte unter „Einstellungen“ eingeben und testen.',
-        });
-      }
+      if (!hasCreds) throw new ServiceError(401, 'MISSING_API_CREDENTIALS', credentialsMessage);
 
-      let nextState = state;
-      if (nextState.status === 'READY' || nextState.status === 'CONNECTING') {
-        const startRes = applyGameEvent(scenario, nextState, {
-          id: `ev_autostart_${randomUUID()}`,
-          sessionId: state.sessionId,
-          type: 'SESSION_STARTED',
-          source: 'SYSTEM',
-          timestamp: Date.now(),
-        });
-        nextState = startRes.state;
-      }
-
-      const now = Date.now();
-
-      nextState.transcript.push({
-        id: `tr_in_${randomUUID()}`,
-        speaker: 'trainee',
-        text: message,
-        timestamp: now,
-        source: inputMethod,
-      });
-
-      try {
-        const aiRes = await generatePatientTextTurn(
-          config,
-          scenario,
-          nextState,
-          message,
-          byokKey
-        );
-
-        let pointsDelta = 0;
-        const resolvedIntentId = aiRes.isClaimedActionOnly
-          ? 'intent_claimed_action_only'
-          : aiRes.detectedIntentId;
-
-        if (resolvedIntentId) {
-          const intentResult = applyGameEvent(scenario, nextState, {
-            id: `ev_ai_text_${randomUUID()}`,
-            sessionId: state.sessionId,
-            type: 'COMMUNICATION_INTENT',
-            intentId: resolvedIntentId,
-            confidence: aiRes.confidence,
-            source: 'VOICE_AI',
-            timestamp: Date.now(),
-          });
-          nextState = intentResult.state;
-          pointsDelta = intentResult.pointsDelta;
-        }
-
-        nextState.transcript.push({
-          id: `tr_out_${randomUUID()}`,
-          speaker: 'patient',
-          text: aiRes.patientReply,
+      return runAi(state.sessionId, reply, async (signal) => {
+        const snapshot = await store.get(state.sessionId);
+        if (!snapshot) throw new Error('SESSION_NOT_FOUND');
+        const canChat = (current: typeof snapshot) => ['READY', 'CONNECTING', 'ACTIVE'].includes(current.status);
+        if (!canChat(snapshot)) throw new ServiceError(409, 'SESSION_INACTIVE', 'Die Simulation ist gerade nicht aktiv.');
+        const incoming = {
+          id: `tr_in_${randomUUID()}`,
+          speaker: 'trainee' as const,
+          text: message,
           timestamp: Date.now(),
           source: inputMethod,
-        });
-        await store.save(nextState);
-
-        return {
-          state: nextState,
-          replyText: aiRes.patientReply,
-          detectedIntentId: resolvedIntentId,
-          confidence: aiRes.confidence,
-          pointsDelta,
-          isLocalMode: false,
-          modelUsed: aiRes.modelUsed,
         };
-      } catch (err) {
-        const { msg, isAuthError, statusCode } = classifyAiHttpError(err);
-        return reply.code(statusCode).send({
-          error: isAuthError ? 'MISSING_API_CREDENTIALS' : 'AI_TEXT_ERROR',
-          message: `KI-Dialogfehler: ${msg}`,
+        if (!store.hasTranscriptRoom(snapshot, message.length, 2)) throw new Error('TRANSCRIPT_LIMIT');
+        const aiRes = await generatePatientTextTurn(config, scenario, snapshot, message, byokKey, signal);
+        const resolvedIntentId = aiRes.isClaimedActionOnly ? 'intent_claimed_action_only' : aiRes.detectedIntentId;
+        const result = await store.update(state.sessionId, (latest) => {
+          signal.throwIfAborted();
+          if (finishingSessions.has(state.sessionId) || !canChat(latest) || latest.eventHistory.slice(snapshot.eventHistory.length)
+            .some((event) => event.type === 'SESSION_PAUSED')) {
+            throw new ServiceError(409, 'SESSION_INACTIVE', 'Die Simulation wurde inzwischen pausiert oder beendet.');
+          }
+          if (!store.hasTranscriptRoom(latest, message.length + aiRes.patientReply.length, 2)) {
+            throw new Error('TRANSCRIPT_LIMIT');
+          }
+          let next = latest;
+          if (next.status === 'READY' || next.status === 'CONNECTING') {
+            next = applyGameEvent(scenario, next, {
+              id: `ev_autostart_${randomUUID()}`,
+              sessionId: latest.sessionId,
+              type: 'SESSION_STARTED',
+              source: 'SYSTEM',
+              timestamp: Date.now(),
+            }).state;
+          }
+          let pointsDelta = 0;
+          if (resolvedIntentId && (!deployment || next.eventHistory.length < 200)) {
+            const intent = applyGameEvent(scenario, next, {
+              id: `ev_ai_text_${randomUUID()}`,
+              sessionId: latest.sessionId,
+              type: 'COMMUNICATION_INTENT',
+              intentId: resolvedIntentId,
+              confidence: aiRes.confidence,
+              source: 'VOICE_AI',
+              timestamp: Date.now(),
+            });
+            next = intent.state;
+            pointsDelta = intent.pointsDelta;
+          }
+          return { state: { ...next, transcript: [
+            ...next.transcript,
+            incoming,
+            { id: `tr_out_${randomUUID()}`, speaker: 'patient' as const,
+              text: aiRes.patientReply, timestamp: Date.now(), source: inputMethod },
+          ] }, pointsDelta };
         });
-      }
+        return { ...result, replyText: aiRes.patientReply, detectedIntentId: resolvedIntentId,
+          confidence: aiRes.confidence, isLocalMode: false, modelUsed: aiRes.modelUsed };
+      });
     }
   );
 
@@ -421,14 +538,12 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       if (!parsed.success) {
         return reply.code(400).send({ error: 'VALIDATION_ERROR', message: 'Ungültiger Transkripteintrag.' });
       }
-      state.transcript.push({
-        id: `tr_${randomUUID()}`,
-        speaker: parsed.data.speaker,
-        text: parsed.data.text,
-        source: parsed.data.source,
-        timestamp: Date.now(),
+      if (deployment && state.status !== 'ACTIVE') {
+        throw new ServiceError(409, 'SESSION_INACTIVE', 'Die Simulation ist gerade nicht aktiv.');
+      }
+      await store.appendTranscript(state.sessionId, {
+        id: `tr_${randomUUID()}`, timestamp: Date.now(), ...parsed.data,
       });
-      await store.save(state);
       return { ok: true };
     }
   );
@@ -446,69 +561,48 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         return reply.code(500).send({ error: 'SCENARIO_MISSING', message: 'Szenario nicht gefunden.' });
       }
       const parsed = DebriefRequestSchema.safeParse(request.body ?? {});
-      const includeEmpathy = parsed.success ? parsed.data.includeEmpathyEvaluation : true;
-      const includeNarrative = parsed.success ? parsed.data.includeAiNarrative : false;
-      const forceRefresh = parsed.success ? parsed.data.forceRefresh : false;
-      const rawByokKey = parsed.success ? parsed.data.localByokApiKey : undefined;
-
-      const { byokKey, hasCreds: hasLiveCreds } = resolveLiveCredentials(rawByokKey);
-
-      let workingState = state;
-      const needsEval =
-        includeEmpathy &&
-        (!workingState.empathyEvaluation ||
-          forceRefresh ||
-          workingState.empathyEvaluation.evaluatedBy !== 'ai');
-
-      if ((needsEval || includeNarrative) && !hasLiveCreds) {
-        return reply.code(401).send({
-          error: 'MISSING_API_CREDENTIALS',
-          message:
-            'Für die KI-Auswertung ist ein gültiger Gemini API-Schlüssel erforderlich. Bitte unter „Einstellungen“ eingeben/testen und die Auswertung erneut starten.',
-        });
+      if (!parsed.success) throw new ServiceError(400, 'VALIDATION_ERROR', 'Ungültige Auswertungsanfrage.');
+      const { includeEmpathyEvaluation, includeAiNarrative, forceRefresh, localByokApiKey } = parsed.data;
+      if (deployment && !['COMPLETED', 'FAILED'].includes(state.status)) {
+        if (!hasServerCreds) throw new ServiceError(401, 'MISSING_API_CREDENTIALS', credentialsMessage);
+        throw new ServiceError(409, 'SESSION_INACTIVE', 'Die Auswertung ist nach Abschluss der Simulation verfügbar.');
       }
+      if (state.liveTranscriptIncomplete && (includeEmpathyEvaluation || includeAiNarrative)) {
+        throw new ServiceError(409, 'TRANSCRIPT_INCOMPLETE',
+          'Das Sprachgespräch konnte nur teilweise gespeichert werden. Die KI-Auswertung wurde ausgelassen.');
+      }
+      const needsEvaluation = includeEmpathyEvaluation &&
+        (!state.empathyEvaluation || forceRefresh || state.empathyEvaluation.evaluatedBy !== 'ai');
+      if (!needsEvaluation && !includeAiNarrative) {
+        return { debriefing: computeDebriefing(scenario, state), state };
+      }
+      const { byokKey, hasCreds } = resolveLiveCredentials(localByokApiKey);
+      if (!hasCreds) throw new ServiceError(401, 'MISSING_API_CREDENTIALS', credentialsMessage);
 
-      try {
-        if (needsEval) {
+      return runAi(state.sessionId, reply, async (signal) => {
+        let workingState = (await store.get(state.sessionId)) ?? state;
+        if (needsEvaluation && (forceRefresh || !workingState.empathyEvaluation ||
+          workingState.empathyEvaluation.evaluatedBy !== 'ai')) {
           const empathyEvaluation = await evaluateEmpathyAndCommunication(
-            config,
-            scenario,
-            workingState,
-            byokKey
+            config, scenario, workingState, byokKey, undefined, signal
           );
-          workingState = {
-            ...workingState,
-            empathyEvaluation,
-          };
-          await store.save(workingState);
+          const saved = await store.update(state.sessionId, (latest) => {
+            signal.throwIfAborted();
+            return { state: { ...latest, empathyEvaluation } };
+          });
+          workingState = saved.state;
         }
-
         const debriefing = computeDebriefing(scenario, workingState);
-
-        if (includeNarrative) {
-          debriefing.aiNarrative = await generateDebriefNarrative(
-            config,
-            scenario,
-            debriefing,
-            byokKey
-          );
+        if (includeAiNarrative) {
+          debriefing.aiNarrative = await generateDebriefNarrative(config, scenario, debriefing, byokKey, signal);
         }
-
         return { debriefing, state: workingState };
-      } catch (err) {
-        const { msg, isAuthError, statusCode } = classifyAiHttpError(err);
-        return reply.code(statusCode).send({
-          error: isAuthError ? 'MISSING_API_CREDENTIALS' : 'AI_EVALUATION_FAILED',
-          message: isAuthError
-            ? `OpenAI API-Schlüssel fehlt oder wurde abgelehnt (${msg}). Bitte unter „Einstellungen“ prüfen.`
-            : `KI-Empathie-Auswertung fehlgeschlagen: ${msg}`,
-        });
-      }
+      });
     }
   );
 
   // API-Schlüssel gegen OpenAI /v1/models prüfen (keine Speicherung auf Festplatte)
-  app.post('/api/test-key', async (request, reply) => {
+  if (!deployment) app.post('/api/test-key', async (request, reply) => {
     const parsed = TestApiKeySchema.safeParse(request.body ?? {});
     if (!parsed.success) {
       return reply.code(400).send({
@@ -541,61 +635,24 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     }
   });
 
-  // Kurzlebiges Client-Secret für OpenAI Realtime API (optional)
-  app.post('/api/live/ephemeral-token', async (request, reply) => {
-    const apiKey = config.geminiApiKey;
-    if (!apiKey) {
-      return reply.code(400).send({
-        error: 'MISSING_OPENAI_API_KEY',
-        message:
-          'Ephemeral Tokens erfordern einen im Backend gesetzten OPENAI_API_KEY.',
-      });
-    }
-
-    try {
-      const res = await fetch('https://api.openai.com/v1/realtime/client_secrets', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({
-          session: {
-            type: 'realtime',
-            model: config.liveModel,
-          },
-        }),
-      });
-      const body = (await res.json().catch(() => ({}))) as {
-        value?: string;
-        expires_at?: number;
-        error?: { message?: string };
-      };
-      if (!res.ok || !body.value) {
-        throw new Error(body.error?.message || `HTTP ${res.status}`);
-      }
-      return {
-        tokenName: body.value,
-        expireTime: body.expires_at
-          ? new Date(body.expires_at * 1000).toISOString()
-          : new Date(Date.now() + 10 * 60 * 1000).toISOString(),
-      };
-    } catch (err) {
-      return reply.code(502).send({
-        error: 'EPHEMERAL_TOKEN_FAILED',
-        message: `Ephemeral Token konnte nicht erzeugt werden: ${
-          err instanceof Error ? err.message : String(err)
-        }`,
-      });
-    }
-  });
-
-  // Bidirektionaler WebSocket-Relay für Gemini 3.8 Live / Audio & Video Avatar
   app.get<{ Params: { sessionId: string } }>(
     '/ws/live/:sessionId',
     { websocket: true },
     (socket, request) => {
-      attachLiveWebSocketHandler(socket, request.params.sessionId, config, store);
+      const { sessionId } = request.params;
+      if (deployment && (liveSockets.has(sessionId) ||
+        liveSockets.size >= deployment.liveConcurrency || !allowLiveStart!())) {
+        socket.send(JSON.stringify({ type: 'error', code: 'SERVER_BUSY',
+          message: 'Alle Sprachplätze sind gerade belegt. Textdialog bleibt verfügbar.', retryable: true }));
+        socket.close(1013);
+        return;
+      }
+      liveSockets.set(sessionId, socket);
+      const release = () => {
+        if (liveSockets.get(sessionId) === socket) liveSockets.delete(sessionId);
+      };
+      socket.once('close', release);
+      attachLiveWebSocketHandler(socket, sessionId, config, store, options.connectRealtime, release);
     }
   );
 

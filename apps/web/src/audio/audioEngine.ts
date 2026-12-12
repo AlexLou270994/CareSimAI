@@ -284,6 +284,7 @@ export class ProgressiveAudioEngine {
     }
     if (raw.length === 0) return 'empty';
 
+    if (this.nextPlayTime - ctx.currentTime > 45) return 'empty';
     const totalFrames = raw.length / 2;
     const samples = new Float32Array(totalFrames);
     const view = new DataView(raw.buffer, raw.byteOffset, raw.length);
@@ -401,11 +402,14 @@ export class ProgressiveAudioEngine {
     window.speechSynthesis.speak(utterance);
   }
 
+  private micGeneration = 0;
+
   async startMicCapture(
     onPcmBase64: (b64: string) => void,
     onMicLevel: (level: number) => void
   ): Promise<void> {
     this.stopMicCapture();
+    const generation = this.micGeneration;
     if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
       throw new Error('Dieser Browser unterstützt keine Mikrofon-Aufnahme (getUserMedia).');
     }
@@ -419,7 +423,23 @@ export class ProgressiveAudioEngine {
       },
     });
 
-    const ctx = await this.ensureContext();
+    try {
+      if (generation !== this.micGeneration) throw new DOMException('Mikrofonstart abgebrochen.', 'AbortError');
+      const ctx = await this.ensureContext();
+      if (generation !== this.micGeneration) throw new DOMException('Mikrofonstart abgebrochen.', 'AbortError');
+      this.attachMicrophone(ctx, stream, onPcmBase64, onMicLevel);
+    } catch (error) {
+      stream.getTracks().forEach((track) => track.stop());
+      throw error;
+    }
+  }
+
+  private attachMicrophone(
+    ctx: AudioContext,
+    stream: MediaStream,
+    onPcmBase64: (b64: string) => void,
+    onMicLevel: (level: number) => void
+  ): void {
     const src = ctx.createMediaStreamSource(stream);
     const processor = ctx.createScriptProcessor(2048, 1, 1);
     const silentGain = ctx.createGain();
@@ -467,6 +487,7 @@ export class ProgressiveAudioEngine {
   }
 
   stopMicCapture(): void {
+    this.micGeneration++;
     this.bargeInLoudFrames = 0;
     if (this.micProcessor) {
       try {

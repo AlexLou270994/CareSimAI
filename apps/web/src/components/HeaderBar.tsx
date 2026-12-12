@@ -7,7 +7,7 @@ import {
   SlidersHorizontal,
 } from 'lucide-react';
 import { NurseAvatarBadge } from '../avatar/NurseAvatarBadge';
-import { hasReadyApiCredentials, useGameStore } from '../store/useGameStore';
+import { hasReadyApiCredentials, isStandalone, useGameStore } from '../store/useGameStore';
 import { Badge, Button } from './ui/primitives';
 
 export const HeaderBar: React.FC = () => {
@@ -133,7 +133,7 @@ export const HeaderBar: React.FC = () => {
               data-testid="mode-badge"
             >
               <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>API-Key erforderlich</span>
+              <span>{isStandalone ? 'API-Key erforderlich' : 'KI nicht verfügbar'}</span>
             </Badge>
           )}
 

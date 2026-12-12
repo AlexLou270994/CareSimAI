@@ -15,7 +15,7 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { AvatarStage } from '../avatar/AvatarStage';
-import { mp4StreamPlayer, useGameStore } from '../store/useGameStore';
+import { isStandalone, mp4StreamPlayer, useGameStore } from '../store/useGameStore';
 import { Badge, Button, Card } from './ui/primitives';
 
 export const AvatarDialogPanel: React.FC = () => {
@@ -302,7 +302,7 @@ export const AvatarDialogPanel: React.FC = () => {
                 <span>Erneut verbinden</span>
               </Button>
             )}
-            {liveError.code === 'MISSING_CREDENTIALS' && (
+            {isStandalone && liveError.code === 'MISSING_CREDENTIALS' && (
               <Button size="sm" variant="outline" onClick={() => setSettingsOpen(true)}>
                 <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>API-Key prüfen</span>

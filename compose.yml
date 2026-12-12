@@ -1,0 +1,32 @@
+name: caresim-ai
+services:
+  caresim:
+    build: .
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      CARESIM_MODE: server
+      HOST: 0.0.0.0
+      PORT: "3001"
+      CARESIM_DATA_FILE: /app/data/sessions.json
+    ports:
+      - "127.0.0.1:8083:3001"
+    volumes:
+      - sessions:/app/data
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 130s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/api/health',{signal:AbortSignal.timeout(2500)}).then(r=>{if(!r.ok)process.exitCode=1}).catch(()=>process.exitCode=1)"]
+      interval: 30s
+      timeout: 4s
+      retries: 3
+      start_period: 10s
+volumes:
+  sessions:

@@ -22,6 +22,7 @@ import {
 import {
   BrowserLiveSocket,
   closeLiveBridgeForSession,
+  finishLiveBridgeForSession,
   notifyLiveSessionActionContext,
 } from './browserLiveSocket';
 import { browserSessionStore } from './browserSessionStore';
@@ -87,6 +88,7 @@ function getStandaloneCapabilities(): ServerCapabilities {
 }
 
 export const apiClient = {
+  allowsBrowserKey: true,
   async getHealth(): Promise<HealthResponse> {
     return {
       ok: true,
@@ -168,7 +170,7 @@ export const apiClient = {
       documentationText?: string;
     }
   ): Promise<SubmitEventResponse> {
-    const state = browserSessionStore.get(sessionId);
+    let state = browserSessionStore.get(sessionId);
     if (!state) {
       throw new Error('Sitzung nicht gefunden.');
     }
@@ -189,7 +191,15 @@ export const apiClient = {
       timestamp: Date.now(),
     };
 
-    const result = applyGameEvent(scenario, state, event);
+    let result = applyGameEvent(scenario, state, event);
+    if (result.accepted && (result.state.status === 'COMPLETED' || result.state.status === 'FAILED')) {
+      const finish = finishLiveBridgeForSession(sessionId);
+      if (finish) {
+        await finish;
+        state = browserSessionStore.get(sessionId) ?? state;
+        result = applyGameEvent(scenario, state, event);
+      }
+    }
 
     if (result.accepted) {
       if (result.patientReaction && state.mode === 'local') {
@@ -380,8 +390,8 @@ export const apiClient = {
       throw new Error('Szenario nicht gefunden.');
     }
 
-    const includeEmpathy = options?.includeEmpathyEvaluation ?? true;
-    const includeNarrative = options?.includeAiNarrative ?? false;
+    const includeEmpathy = !state.liveTranscriptIncomplete && (options?.includeEmpathyEvaluation ?? true);
+    const includeNarrative = !state.liveTranscriptIncomplete && (options?.includeAiNarrative ?? false);
     const forceRefresh = options?.forceRefresh ?? false;
     const apiKey = readStoredApiKey(options?.localByokApiKey);
 

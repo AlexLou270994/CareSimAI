@@ -11,7 +11,7 @@ import {
   Stethoscope,
   TrendingUp,
 } from 'lucide-react';
-import { hasReadyApiCredentials, useGameStore } from '../store/useGameStore';
+import { hasReadyApiCredentials, isStandalone, unavailableKiMessage, useGameStore } from '../store/useGameStore';
 import { LegalContent } from './LegalModal';
 import { Badge, Button, Card } from './ui/primitives';
 
@@ -59,7 +59,7 @@ export const StartScreen: React.FC = () => {
                 CareSim AI • Pflegeausbildung
               </Badge>
               <Badge tone={hasReadyCreds ? 'emerald' : 'amber'}>
-                {hasReadyCreds ? 'Live-KI bereit' : 'API-Key erforderlich'}
+                {hasReadyCreds ? 'Live-KI bereit' : isStandalone ? 'API-Key erforderlich' : 'KI nicht verfügbar'}
               </Badge>
             </div>
 
@@ -103,7 +103,7 @@ export const StartScreen: React.FC = () => {
               className="text-stone-700 hover:bg-white/70"
             >
               <KeyRound className="h-4 w-4" aria-hidden="true" />
-              <span>{hasReadyCreds ? 'API-Key & Einstellungen' : 'OpenAI API-Key eingeben'}</span>
+              <span>{isStandalone ? (hasReadyCreds ? 'API-Key & Einstellungen' : 'OpenAI API-Key eingeben') : 'Einstellungen'}</span>
             </Button>
           </div>
         </div>
@@ -119,15 +119,13 @@ export const StartScreen: React.FC = () => {
             <div className="space-y-1">
               <div className="flex items-center gap-2 text-sm font-bold text-amber-950">
                 <KeyRound className="h-4 w-4 text-amber-700" aria-hidden="true" />
-                <span>Schritt 1: OpenAI API-Schlüssel hinterlegen</span>
+                <span>{isStandalone ? 'OpenAI API-Schlüssel hinterlegen' : 'KI-Verbindung nicht verfügbar'}</span>
               </div>
               <p className="text-xs leading-relaxed text-amber-900">
-                Für Echtzeit-Sprachdialog und KI-Empathie-Auswertung ist ein gültiger
-                OpenAI API-Key erforderlich. Hinterlegen und testen Sie ihn direkt in den
-                Einstellungen.
+                {isStandalone ? 'Bitte hinterlegen und testen Sie einen OpenAI API-Schlüssel in den Einstellungen.' : unavailableKiMessage}
               </p>
             </div>
-            <Button
+            {isStandalone && <Button
               size="md"
               onClick={() => setSettingsOpen(true)}
               data-testid="banner-api-key-btn"
@@ -135,7 +133,7 @@ export const StartScreen: React.FC = () => {
             >
               <KeyRound className="h-4 w-4" aria-hidden="true" />
               <span>API-Key eingeben &amp; testen</span>
-            </Button>
+            </Button>}
           </div>
         </Card>
       )}

@@ -19,6 +19,7 @@ const { mockSessions, mockApi } = vi.hoisted(() => {
   return {
     mockSessions: sessions,
     mockApi: {
+      allowsBrowserKey: true,
       getHealth: vi.fn(),
       getScenarios: vi.fn(),
       getSessions: vi.fn(),

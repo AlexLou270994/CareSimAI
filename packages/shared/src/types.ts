@@ -295,6 +295,9 @@ export interface EmpathyEvaluation {
 }
 
 export interface GameState {
+  liveTranscriptIncomplete?: boolean;
+  /** Serverseitige Reihenfolge gespeicherter Zustände. */
+  revision?: number;
   sessionId: string;
   scenarioId: string;
   scenarioVersion: string;

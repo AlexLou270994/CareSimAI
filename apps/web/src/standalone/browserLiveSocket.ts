@@ -6,6 +6,8 @@ import {
   isResumedSimulation,
   LiveClientInitMessageSchema,
   ReportCommunicationIntentToolSchema,
+  RealtimeTurns,
+  realtimeResponseId,
   type GameEvent,
   type GameState,
   type ScenarioDefinition,
@@ -28,6 +30,7 @@ export type LiveErrorCode =
 interface LiveBridgeHandle {
   sessionId: string;
   close: () => void;
+  finish: () => Promise<boolean>;
   notifyActionContext: (summary: string) => void;
 }
 
@@ -43,6 +46,10 @@ export function closeLiveBridgeForSession(sessionId: string): void {
     existing.close();
     activeBridges.delete(sessionId);
   }
+}
+
+export function finishLiveBridgeForSession(sessionId: string): Promise<boolean> | undefined {
+  return activeBridges.get(sessionId)?.finish();
 }
 
 function extractErrorMessage(err: unknown): string {
@@ -62,7 +69,8 @@ function classifyOpenAiError(err: unknown): {
   retryable: boolean;
 } {
   const raw = extractErrorMessage(err);
-  const lower = raw.toLowerCase();
+  const payload = err as { error?: { code?: string }; code?: string } | undefined;
+  const lower = `${payload?.error?.code ?? payload?.code ?? ''} ${raw}`.toLowerCase();
 
   if (
     lower.includes('invalid_api_key') ||
@@ -189,13 +197,57 @@ export class BrowserLiveSocket {
   private currentScenario: ScenarioDefinition | null = null;
   private currentState: GameState | null = null;
 
+  private readonly turns = new RealtimeTurns(
+    () => this.sendUpstream({ type: 'response.create' }),
+    () => this.cleanup(true),
+  );
+  private readonly transcribing = new Set<string>();
+  private readonly transcribed = new Set<string>();
+  private speechItem?: string;
+  private hadAudio = false;
+  private fencePending = false;
+  private commitPending = false;
+  private incomplete = false;
+  private finishing?: Promise<boolean>;
+  private resolveFinish?: (complete: boolean) => void;
+  private drainTimer?: ReturnType<typeof setTimeout>;
+
+  private sendUpstream(message: Record<string, unknown>): void {
+    if (!this.closed && this.realtimeWs?.readyState === 1) this.realtimeWs.send(JSON.stringify(message));
+  }
+
+  private hasPendingSpeech(): boolean {
+    return this.turns.busy || this.transcribing.size > 0 || Boolean(this.speechItem) ||
+      this.fencePending || this.commitPending;
+  }
+
+  finish(): Promise<boolean> {
+    if (this.finishing) return this.finishing;
+    this.finishing = new Promise((resolve) => { this.resolveFinish = resolve; });
+    this.drainTimer = setTimeout(() => this.cleanup(true), 12_000);
+    if (this.hadAudio && this.realtimeWs?.readyState === 1) {
+      this.fencePending = true;
+      this.sendUpstream({ type: 'session.update', session: { type: 'realtime' } });
+    }
+    this.checkDrain();
+    return this.finishing;
+  }
+
+  private checkDrain(): void {
+    if (this.resolveFinish && !this.hasPendingSpeech()) {
+      if (!this.incomplete) this.emit({ type: 'turn_complete' });
+      this.cleanup(true);
+    }
+  }
+
   constructor(private readonly sessionId: string) {
     closeLiveBridgeForSession(sessionId);
     activeBridges.set(sessionId, {
       sessionId,
       close: () => this.cleanup(false),
+      finish: () => this.finish(),
       notifyActionContext: (summary: string) => {
-        if (!this.realtimeWs || this.closed || this.realtimeWs.readyState !== 1) return;
+        if (!this.realtimeWs || this.closed || this.finishing || this.realtimeWs.readyState !== 1) return;
         try {
           this.realtimeWs.send(
             JSON.stringify({
@@ -232,7 +284,16 @@ export class BrowserLiveSocket {
 
   private cleanup(fireOnClose: boolean): void {
     if (this.closed) return;
+    const complete = !this.incomplete && !this.hasPendingSpeech();
     this.closed = true;
+    clearTimeout(this.drainTimer);
+    this.turns.close();
+    if (!complete) {
+      const state = browserSessionStore.get(this.sessionId);
+      if (state) browserSessionStore.save({ ...state, liveTranscriptIncomplete: true });
+    }
+    this.resolveFinish?.(complete);
+    this.resolveFinish = undefined;
     this.readyState = 3; // CLOSED
     if (this.realtimeWs) {
       try {
@@ -276,6 +337,8 @@ export class BrowserLiveSocket {
       return;
     }
 
+    if (this.finishing) return;
+
     if (msg.type === 'init') {
       await this.handleInit(msg);
       return;
@@ -284,6 +347,7 @@ export class BrowserLiveSocket {
     if (msg.type === 'audio' && this.realtimeWs && this.realtimeWs.readyState === 1) {
       const data = typeof msg.data === 'string' ? msg.data : '';
       if (!data) return;
+      this.hadAudio = true;
       try {
         this.realtimeWs.send(
           JSON.stringify({
@@ -311,7 +375,7 @@ export class BrowserLiveSocket {
             },
           })
         );
-        this.realtimeWs.send(JSON.stringify({ type: 'response.create' }));
+        this.turns.request();
       } catch {
         this.emit({
           type: 'error',
@@ -472,6 +536,8 @@ export class BrowserLiveSocket {
                       },
                       turn_detection: {
                         type: 'server_vad',
+                        create_response: false,
+                        interrupt_response: true,
                         threshold: 0.55,
                         prefix_padding_ms: 400,
                         silence_duration_ms: 950,
@@ -501,6 +567,13 @@ export class BrowserLiveSocket {
                   timeoutId = null;
                 }
                 resolve(candidateWs);
+              } else if (this.fencePending) {
+                this.fencePending = false;
+                if (this.speechItem && !this.transcribing.has(this.speechItem)) {
+                  this.commitPending = true;
+                  this.sendUpstream({ type: 'input_audio_buffer.commit' });
+                }
+                this.checkDrain();
               }
               return;
             }
@@ -514,30 +587,60 @@ export class BrowserLiveSocket {
                   window.clearTimeout(timeoutId);
                   timeoutId = null;
                 }
-                reject(new Error(errMsg));
+                reject(payload.error ?? new Error(errMsg));
                 return;
               }
-              const classified = classifyOpenAiError(errMsg);
+              const classified = classifyOpenAiError(payload);
               this.emit({
                 type: 'error',
                 code: classified.code,
                 message: classified.message,
                 retryable: classified.retryable,
               });
+              this.cleanup(true);
+              return;
+            }
+
+            if (eventType === 'response.created') {
+              const id = realtimeResponseId((payload.response as { id?: unknown } | undefined)?.id);
+              if (id) this.turns.created(id);
               return;
             }
 
             if (eventType === 'input_audio_buffer.speech_started') {
+              this.speechItem = realtimeResponseId(payload.item_id);
               this.emit({ type: 'interrupted' });
               return;
             }
 
+            if (eventType === 'input_audio_buffer.committed') {
+              const id = realtimeResponseId(payload.item_id);
+              if (!id || this.transcribing.has(id) || this.transcribed.has(id)) return;
+              this.speechItem = undefined;
+              this.transcribing.add(id);
+              const manual = this.commitPending;
+              this.commitPending = false;
+              if (!manual) this.turns.request();
+              return;
+            }
+
+            if (eventType === 'conversation.item.input_audio_transcription.failed') {
+              const id = realtimeResponseId(payload.item_id);
+              if (id && this.transcribing.delete(id)) {
+                this.transcribed.add(id);
+                this.incomplete = true;
+              }
+              this.checkDrain();
+              return;
+            }
+
+            const responseId = realtimeResponseId(payload.response_id);
             if (
               eventType === 'response.output_audio.delta' ||
               eventType === 'response.audio.delta'
             ) {
               const delta = typeof payload.delta === 'string' ? payload.delta : '';
-              if (delta) {
+              if (delta && responseId && this.turns.owns(responseId)) {
                 this.emit({
                   type: 'media',
                   mimeType: 'audio/pcm;rate=24000',
@@ -554,7 +657,7 @@ export class BrowserLiveSocket {
               eventType === 'response.text.delta'
             ) {
               const delta = typeof payload.delta === 'string' ? payload.delta : '';
-              if (delta) {
+              if (delta && responseId && this.turns.owns(responseId)) {
                 this.emit({
                   type: 'transcript',
                   speaker: 'patient',
@@ -566,6 +669,9 @@ export class BrowserLiveSocket {
             }
 
             if (eventType === 'conversation.item.input_audio_transcription.completed') {
+              const id = realtimeResponseId(payload.item_id);
+              if (!id || !this.transcribing.delete(id)) return;
+              this.transcribed.add(id);
               const transcript =
                 typeof payload.transcript === 'string' ? payload.transcript : '';
               if (transcript) {
@@ -576,6 +682,8 @@ export class BrowserLiveSocket {
                   isPartial: false,
                 });
               }
+              if (!this.turns.busy) this.emit({ type: 'turn_complete' });
+              this.checkDrain();
               return;
             }
 
@@ -591,7 +699,7 @@ export class BrowserLiveSocket {
                 }
               }
 
-              if (callId && fnName) {
+              if (responseId && realtimeResponseId(callId) && fnName && this.turns.startTool(responseId, callId)) {
                 let outputPayload: Record<string, unknown>;
                 if (
                   fnName === 'report_communication_intent' &&
@@ -607,7 +715,7 @@ export class BrowserLiveSocket {
                     const latestState =
                       browserSessionStore.get(this.sessionId) ?? this.currentState;
                     const event: GameEvent = {
-                      id: `ai_intent_${crypto.randomUUID()}`,
+                      id: `ai_intent_${callId}`,
                       sessionId: this.sessionId,
                       type: 'COMMUNICATION_INTENT',
                       intentId,
@@ -661,7 +769,8 @@ export class BrowserLiveSocket {
                         },
                       })
                     );
-                    candidateWs.send(JSON.stringify({ type: 'response.create' }));
+                    this.turns.toolSent(responseId, callId);
+                    this.checkDrain();
                   } catch {
                     // ignore if closed
                   }
@@ -671,22 +780,38 @@ export class BrowserLiveSocket {
             }
 
             if (eventType === 'response.done') {
-              const respObj = payload.response as
-                | { status?: string; status_details?: { error?: { message?: string } } }
-                | undefined;
-              if (respObj?.status === 'failed') {
-                const failMsg =
-                  respObj.status_details?.error?.message ||
-                  'OpenAI Realtime-Antwort fehlgeschlagen.';
-                const classified = classifyOpenAiError(failMsg);
-                this.emit({
-                  type: 'error',
-                  code: classified.code,
-                  message: classified.message,
-                  retryable: classified.retryable,
-                });
+              const response = payload.response as {
+                id?: unknown;
+                status?: string;
+                status_details?: { error?: unknown };
+                output?: Array<{ type?: string; call_id?: unknown; status?: string;
+                  content?: Array<{ type?: string; text?: string; transcript?: string }> }>;
+              } | undefined;
+              const responseId = realtimeResponseId(response?.id);
+              if (!responseId || !this.turns.owns(responseId)) return;
+              const completed = response?.status === 'completed';
+              if (completed) {
+                const content = (response?.output ?? []).flatMap((item) => item.content ?? []);
+                const fullText = content.map((item) =>
+                  item.type === 'output_audio' ? item.transcript : item.type === 'output_text' ? item.text : ''
+                ).filter(Boolean).join(' ');
+                if (fullText) this.emit({ type: 'transcript', speaker: 'patient', text: fullText, isPartial: false });
+              } else {
+                this.incomplete ||= Boolean(this.finishing) || response?.status !== 'cancelled';
+                this.emit({ type: 'interrupted' });
               }
               this.emit({ type: 'turn_complete' });
+              if (response?.status === 'failed') {
+                this.emit({ type: 'error', ...classifyOpenAiError({ error: response.status_details?.error }) });
+                this.cleanup(true);
+                return;
+              }
+              const calls = (response?.output ?? []).flatMap((item) => {
+                const callId = realtimeResponseId(item.call_id);
+                return item.type === 'function_call' && callId && (!item.status || item.status === 'completed') ? [callId] : [];
+              });
+              this.turns.done(responseId, completed, calls);
+              this.checkDrain();
             }
           };
 
@@ -707,6 +832,7 @@ export class BrowserLiveSocket {
               message: 'Verbindung zum OpenAI Realtime-Dienst unterbrochen.',
               retryable: true,
             });
+            this.cleanup(true);
           };
 
           candidateWs.onclose = (closeEvent: CloseEvent) => {
@@ -734,6 +860,7 @@ export class BrowserLiveSocket {
                 retryable: true,
               });
             }
+            this.cleanup(true);
           };
         });
 
@@ -832,7 +959,7 @@ export class BrowserLiveSocket {
               },
             })
           );
-          this.realtimeWs.send(JSON.stringify({ type: 'response.create' }));
+          this.turns.request();
         }
       } catch {
         // ignore if immediately closed

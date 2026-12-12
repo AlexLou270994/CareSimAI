@@ -9,3 +9,13 @@ test-results
 coverage
 .DS_Store
 *.tsbuildinfo
+.env.*
+!.env.example
+*.log
+data/
+dist-standalone/
+__MACOSX/
+*.pem
+*.key
+*.p12
+*.pfx

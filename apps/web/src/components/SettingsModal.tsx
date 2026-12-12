@@ -14,7 +14,7 @@ import {
   Volume2,
   X,
 } from 'lucide-react';
-import { hasReadyApiCredentials, useGameStore } from '../store/useGameStore';
+import { hasReadyApiCredentials, isStandalone, useGameStore } from '../store/useGameStore';
 import { Badge, Button, SegmentedTabs } from './ui/primitives';
 
 type SettingsTab = 'api' | 'avatar' | 'audio';
@@ -202,7 +202,7 @@ export const SettingsModal: React.FC = () => {
             items={[
               {
                 id: 'api',
-                label: 'API-Schlüssel',
+                label: isStandalone ? 'API-Schlüssel' : 'KI-Verbindung',
                 icon: <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />,
                 testId: 'settings-tab-api',
                 badge: isByokCurrentlyActive || hasServerCreds ? (
@@ -230,7 +230,7 @@ export const SettingsModal: React.FC = () => {
         <div className="flex-1 overflow-y-auto p-6 text-sm space-y-5">
           {activeTab === 'api' && (
             <>
-              <section className="space-y-3 rounded-xl border-2 border-teal-200 bg-teal-50/40 p-4">
+              {isStandalone && <section className="space-y-3 rounded-xl border-2 border-teal-200 bg-teal-50/40 p-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2 font-bold text-slate-900">
                     <KeyRound className="h-4 w-4 text-teal-700" />
@@ -345,19 +345,16 @@ export const SettingsModal: React.FC = () => {
                     <code>.env</code>.
                   </p>
                 </div>
-              </section>
+              </section>}
 
               <section className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-2.5">
                 <div className="flex items-center gap-2 font-semibold text-slate-800">
                   <Server className="h-4 w-4 text-teal-600" />
-                  <span>Erkannte Server-Konfiguration (.env)</span>
+                  <span>KI-Verbindung über den Server</span>
                 </div>
                 <div className="flex flex-wrap gap-2">
                   <Badge tone={capabilities?.hasGeminiApiKey ? 'emerald' : 'neutral'}>
                     Server API-Key: {capabilities?.hasGeminiApiKey ? 'konfiguriert' : 'nicht gesetzt'}
-                  </Badge>
-                  <Badge tone={capabilities?.hasVertexAiConfig ? 'emerald' : 'neutral'}>
-                    Vertex AI Projekt: {capabilities?.hasVertexAiConfig ? 'konfiguriert' : 'nicht gesetzt'}
                   </Badge>
                   <Badge tone={capabilities?.liveAvatarVideoEnabled ? 'teal' : 'neutral'}>
                     Video-Avatar: {capabilities?.liveAvatarVideoEnabled ? 'aktiv' : '2D-Fallback'}

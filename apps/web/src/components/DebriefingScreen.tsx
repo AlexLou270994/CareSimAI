@@ -18,7 +18,7 @@ import {
   TrendingUp,
   XCircle,
 } from 'lucide-react';
-import { hasReadyApiCredentials, useGameStore } from '../store/useGameStore';
+import { hasReadyApiCredentials, isStandalone, useGameStore } from '../store/useGameStore';
 import { Badge, Button, Card, CollapsibleSection, ProgressBar } from './ui/primitives';
 
 export const DebriefingScreen: React.FC = () => {
@@ -53,7 +53,7 @@ export const DebriefingScreen: React.FC = () => {
     );
   }
 
-  const canUseAiNarrative = hasReadyApiCredentials({
+  const canUseAiNarrative = !gameState?.liveTranscriptIncomplete && hasReadyApiCredentials({
     capabilities,
     byokEnabled,
     byokApiKey,
@@ -233,7 +233,13 @@ export const DebriefingScreen: React.FC = () => {
       )}
 
       {/* 2. Kommunikation & Empathie */}
-      {debriefError ? (
+      {gameState?.liveTranscriptIncomplete ? (
+        <Card className="border-2 border-amber-300 bg-amber-50 p-5 text-amber-950" data-testid="incomplete-transcript">
+          <h2 className="font-bold">Sprachgespräch unvollständig</h2>
+          <p>Ein Teil des Gesprächs konnte nicht bestätigt werden. Die regelbasierten Ergebnisse bleiben verfügbar.
+            Für eine vollständige KI-Auswertung starten Sie die Simulation erneut.</p>
+        </Card>
+      ) : debriefError ? (
         <Card
           className="border-2 border-rose-300 bg-rose-50 p-5 text-rose-950 space-y-4"
           data-testid="empathy-error-card"
@@ -266,7 +272,7 @@ export const DebriefingScreen: React.FC = () => {
             </Button>
             <Button size="sm" variant="outline" onClick={() => setSettingsOpen(true)}>
               <KeyRound className="h-3.5 w-3.5" />
-              <span>API-Key prüfen</span>
+              <span>{isStandalone ? 'API-Key prüfen' : 'Einstellungen'}</span>
             </Button>
           </div>
         </Card>
@@ -299,7 +305,7 @@ export const DebriefingScreen: React.FC = () => {
               </Button>
               <Button size="sm" variant="outline" onClick={() => setSettingsOpen(true)}>
                 <KeyRound className="h-3.5 w-3.5" />
-                <span>API-Key prüfen</span>
+                <span>{isStandalone ? 'API-Key prüfen' : 'Einstellungen'}</span>
               </Button>
             </div>
           </div>

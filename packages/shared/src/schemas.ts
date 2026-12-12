@@ -47,6 +47,7 @@ export const CreateSessionRequestSchema = z.object({
 });
 
 export const SubmitGameEventRequestSchema = z.object({
+  requestId: z.string().uuid().optional(),
   type: GameEventTypeSchema,
   actionId: z.string().min(1).max(120).optional(),
   intentId: z.string().min(1).max(120).optional(),

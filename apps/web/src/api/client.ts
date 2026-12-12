@@ -49,7 +49,7 @@ async function requestJson<T>(
   try {
     const res = await fetch(url, {
       ...init,
-      signal: controller.signal,
+      signal: init?.signal ? AbortSignal.any([controller.signal, init.signal]) : controller.signal,
       headers: {
         'Content-Type': 'application/json',
         ...(init?.headers ?? {}),
@@ -76,6 +76,7 @@ async function requestJson<T>(
 }
 
 export const apiClient = {
+  allowsBrowserKey: false,
   getHealth(): Promise<HealthResponse> {
     return requestJson<HealthResponse>('/api/health');
   },
@@ -124,14 +125,16 @@ export const apiClient = {
       confidence?: number;
       source?: 'USER_ACTION' | 'VOICE_AI' | 'TEXT_PARSER' | 'LOCAL_DIALOG' | 'SYSTEM';
       documentationText?: string;
+      requestId?: string;
     }
   ): Promise<SubmitEventResponse> {
     return requestJson<SubmitEventResponse>(
       `/api/sessions/${encodeURIComponent(sessionId)}/events`,
       {
         method: 'POST',
-        body: JSON.stringify(payload),
-      }
+        body: JSON.stringify({ ...payload, requestId: payload.requestId ?? crypto.randomUUID() }),
+      },
+      18_000
     );
   },
 
@@ -141,14 +144,17 @@ export const apiClient = {
       message: string;
       inputMethod: 'text' | 'voice' | 'local';
       localByokApiKey?: string;
-    }
+    },
+    signal?: AbortSignal
   ): Promise<ChatTurnResponse> {
     return requestJson<ChatTurnResponse>(
       `/api/sessions/${encodeURIComponent(sessionId)}/chat`,
       {
         method: 'POST',
         body: JSON.stringify(payload),
-      }
+        signal,
+      },
+      80_000
     );
   },
 
@@ -173,15 +179,17 @@ export const apiClient = {
       includeAiNarrative?: boolean;
       forceRefresh?: boolean;
       localByokApiKey?: string;
-    }
+    },
+    signal?: AbortSignal
   ): Promise<{ debriefing: DebriefingResult; state?: GameState }> {
     return requestJson(
       `/api/sessions/${encodeURIComponent(sessionId)}/debrief`,
       {
         method: 'POST',
         body: JSON.stringify(options ?? {}),
+        signal,
       },
-      28000
+      120_000
     );
   },
 

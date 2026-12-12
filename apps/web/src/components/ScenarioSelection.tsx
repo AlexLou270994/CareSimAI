@@ -8,7 +8,7 @@ import {
   ShieldAlert,
   UserRound,
 } from 'lucide-react';
-import { hasReadyApiCredentials, useGameStore } from '../store/useGameStore';
+import { hasReadyApiCredentials, isStandalone, unavailableKiMessage, useGameStore } from '../store/useGameStore';
 import { Badge, Button, Card, CollapsibleSection } from './ui/primitives';
 
 export const ScenarioSelection: React.FC = () => {
@@ -70,7 +70,7 @@ export const ScenarioSelection: React.FC = () => {
           onClick={() => setSettingsOpen(true)}
         >
           <KeyRound className="h-4 w-4" aria-hidden="true" />
-          <span>{hasReadyCreds ? 'API-Key aktiv' : 'OpenAI API-Key eingeben'}</span>
+          <span>{isStandalone ? (hasReadyCreds ? 'API-Key aktiv' : 'OpenAI API-Key eingeben') : 'Einstellungen'}</span>
         </Button>
       </div>
 
@@ -82,21 +82,20 @@ export const ScenarioSelection: React.FC = () => {
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="space-y-0.5 text-xs">
               <p className="font-bold">
-                Funktionierender OpenAI API-Schlüssel zum Starten erforderlich
+                {isStandalone ? 'OpenAI API-Schlüssel zum Starten erforderlich' : 'KI-Verbindung nicht verfügbar'}
               </p>
               <p className="text-amber-900">
-                Bitte geben Sie einen gültigen API-Key ein und testen Sie die Verbindung unter
-                „Einstellungen“, um eines der vier Pflegeszenarien zu starten.
+                {isStandalone ? 'Bitte geben Sie einen API-Schlüssel in den Einstellungen ein und testen Sie die Verbindung.' : unavailableKiMessage}
               </p>
             </div>
-            <Button
+            {isStandalone && <Button
               size="sm"
               onClick={() => setSettingsOpen(true)}
               className="bg-amber-600 text-white hover:bg-amber-700"
             >
               <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
               <span>API-Key eingeben &amp; testen</span>
-            </Button>
+            </Button>}
           </div>
         </Card>
       )}
@@ -202,7 +201,7 @@ export const ScenarioSelection: React.FC = () => {
                   ) : (
                     <>
                       <KeyRound className="h-4 w-4" aria-hidden="true" />
-                      <span>API-Key erforderlich (Einstellungen)</span>
+                      <span>{isStandalone ? 'API-Key erforderlich (Einstellungen)' : 'KI nicht verfügbar'}</span>
                     </>
                   )}
                 </Button>

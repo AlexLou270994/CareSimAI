@@ -11,9 +11,12 @@ import {
   Stethoscope,
   TrendingUp,
 } from 'lucide-react';
+import fachtagQrUrl from '../assets/fachtag-qr.svg';
 import { hasReadyApiCredentials, isStandalone, unavailableKiMessage, useGameStore } from '../store/useGameStore';
 import { LegalContent } from './LegalModal';
 import { Badge, Button, Card } from './ui/primitives';
+
+const FACHTAG_EVENT_URL = 'https://pt-pflege.kiwerkstatt.nrw';
 
 export const StartScreen: React.FC = () => {
   const {
@@ -310,6 +313,22 @@ export const StartScreen: React.FC = () => {
           <LegalContent />
         </div>
       </Card>
+
+      <div className="flex flex-col items-center gap-3 pt-4 text-center sm:pt-6">
+        <img
+          src={fachtagQrUrl}
+          alt="QR-Code zur Fachtag-Webseite von CareSim AI (pt-pflege.kiwerkstatt.nrw)"
+          width={220}
+          height={220}
+          className="h-auto w-[220px] max-w-full rounded-xl bg-white p-1 shadow-xs sm:w-60"
+        />
+        <a
+          href={FACHTAG_EVENT_URL}
+          className="break-all text-xl font-bold text-teal-900 underline underline-offset-4 hover:text-teal-700 sm:text-2xl"
+        >
+          pt-pflege.kiwerkstatt.nrw
+        </a>
+      </div>
     </main>
   );
 };
